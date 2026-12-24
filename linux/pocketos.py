@@ -22,23 +22,69 @@ STAGES = {"START": "Запускаем QEMU…", "KERNEL": "Запускаем �
           "RETRY": "Повторяем запуск с программной графикой…"}
 
 
+def kvm_status():
+    try:
+        with open("/dev/kvm", "r+b", buffering=0) as device:
+            if fcntl.ioctl(device, 0xAE00) == 12:  # KVM_GET_API_VERSION
+                return "KVM", ""
+    except PermissionError:
+        return "TCG", "Нет доступа к /dev/kvm. Проверьте права на KVM в Linux."
+    except OSError:
+        pass
+    try:
+        cpu = Path("/proc/cpuinfo").read_text().split("\n\n", 1)[0].split()
+    except OSError:
+        cpu = []
+    if "svm" in cpu or "vmx" in cpu:
+        return "TCG", "Проверьте модуль kvm_amd или kvm_intel и доступ к /dev/kvm."
+    option = "SVM Mode (AMD-V)" if "AuthenticAMD" in cpu else "Intel Virtualization Technology (VT-x)" if "GenuineIntel" in cpu else "аппаратную виртуализацию"
+    return "TCG", f"Включите {option} в UEFI/BIOS и перезагрузите компьютер."
+
+
 def session_env(personal, browser=None):
     env = os.environ.copy()
-    for name in ("POCKETOS_PROFILE_PIPE", "POCKETOS_PROFILE_NEW", "POCKETOS_BROWSER"):
+    for name in ("POCKETOS_TEMP_INITRD", "POCKETOS_PROFILE_PIPE", "POCKETOS_PROFILE_NEW", "POCKETOS_BROWSER"):
         env.pop(name, None)
     if personal:
         env["POCKETOS_PROFILE_PIPE"] = KEY_FILE
         env["POCKETOS_PROFILE_NEW"] = "1" if personal.needs_setup else "0"
-        if browser:
-            env["POCKETOS_BROWSER"] = browser
+    if browser:
+        env["POCKETOS_BROWSER"] = browser
     return env
 
 
+def ram_initrd(root, password):
+    """Add a per-boot newc entry before the normal compressed initramfs."""
+    hashed = subprocess.check_output(["openssl", "passwd", "-6", "-stdin"],
+                                     input=password.encode("utf-8") + b"\n").strip()
+    if not hashed.startswith(b"$6$") or b"\n" in hashed or b":" in hashed:
+        raise ValueError("Не удалось подготовить пароль KDE.")
+    stream = os.fdopen(os.memfd_create("PocketOS-boot", os.MFD_CLOEXEC), "w+b")
+    for number, (name, data) in enumerate(((b"pocketos-session", hashed), (b"TRAILER!!!", b"")), 1):
+        fields = (number, 0o100600, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(name) + 1, 0)
+        stream.write(b"070701" + b"".join(b"%08x" % value for value in fields) + name + b"\0")
+        stream.write(bytes(-stream.tell() % 4))
+        stream.write(data)
+        stream.write(bytes(-stream.tell() % 4))
+    with (root / "system/initrd.img").open("rb") as base:
+        shutil.copyfileobj(base, stream)
+    stream.seek(0)
+    return stream
+
+
 def run_vm(command, profile, secret, browser, show=print):
-    with key_file(secret) if profile else open(os.devnull, "rb") as stream:
+    env = session_env(profile, browser)
+    if profile:
+        source = key_file(secret)
+    elif secret:
+        root = Path(command[command.index("--root") + 1])
+        source = ram_initrd(root, secret)
+        env["POCKETOS_TEMP_INITRD"] = "1"
+    else:
+        source = open(os.devnull, "rb")
+    with source as stream:
         process = subprocess.Popen(command, stdin=stream, stdout=subprocess.PIPE,
-                                   env=session_env(profile, browser), text=True,
-                                   start_new_session=True)
+                                   env=env, text=True, start_new_session=True)
         try:
             for line in process.stdout:
                 if not line.startswith("UI:"):
@@ -140,6 +186,42 @@ class Wizard:
             widget.destroy()
         return list(choices)[result - 1]
 
+    def temporary_password(self):
+        gtk = self.gtk
+        self.label("Пароль блокировки экрана KDE · по желанию")
+        self.label("Действует только до выключения. Личный профиль остаётся закрытым. Чтобы продолжить без пароля, нажмите «Пропустить».")
+        first = gtk.Entry(visibility=False, placeholder_text="Пароль на этот сеанс")
+        second = gtk.Entry(visibility=False, placeholder_text="Повторите пароль")
+        self.box.add(first)
+        self.box.add(second)
+        status = self.label("")
+        skip = self.window.add_button("Пропустить", gtk.ResponseType.NO)
+        submit = self.window.add_button("Далее", gtk.ResponseType.OK)
+        second.connect("activate", lambda _: submit.clicked())
+        self.window.show_all()
+        first.grab_focus()
+        try:
+            while True:
+                answer = self.window.run()
+                if answer == gtk.ResponseType.NO:
+                    return None
+                if answer != gtk.ResponseType.OK:
+                    raise SystemExit(0)
+                value = first.get_text()
+                if not 8 <= len(value.encode()) <= 128 or "\n" in value or "\r" in value:
+                    status.set_text("Введите от 8 до 128 байт без переноса строки.")
+                elif value != second.get_text():
+                    status.set_text("Пароли не совпадают.")
+                else:
+                    return value
+        finally:
+            first.set_text("")
+            second.set_text("")
+            for widget in self.box.get_children():
+                widget.destroy()
+            skip.destroy()
+            submit.destroy()
+
     def login(self, profile):
         gtk = self.gtk
         self.label("Создание личного диска · 3 ГиБ" if profile.new else "Вход в личный профиль")
@@ -229,14 +311,21 @@ def main():
     backends = subprocess.check_output(["qemu-system-x86_64", "-display", "help"], text=True)
     if "gtk" not in backends.split():
         raise RuntimeError("Установите модуль GTK для QEMU (qemu-ui-gtk или qemu-system-gui).")
+    accelerator, advice = kvm_status()
     if args.doctor:
-        print("Ускорение:", "KVM" if os.access("/dev/kvm", os.R_OK | os.W_OK) else "TCG")
+        print("Ускорение:", accelerator, advice)
         return subprocess.call(command, env=session_env(None))
+    command += ["--accel", accelerator.lower()]
+    if accelerator == "TCG":
+        command += ["--cpus", "2"]
+        print("Программная эмуляция TCG: возможны задержки. " + advice, file=sys.stderr)
     if args.temporary:
-        run_vm(command, None, None, None)
+        run_vm(command, None, None, "firefox")
         return 0
     ui = Wizard()
     try:
+        if advice:
+            ui.label("Медленный режим TCG · аппаратное ускорение недоступно. " + advice)
         mode = ui.choose("Как запустить PocketOS?\n\nВременный сеанс хранит изменения в памяти до выхода. "
                          "Личный сохраняет домашнюю папку KDE на флешке.",
                          {"temporary": "Временный сеанс", "personal": "Личный сеанс"})
@@ -252,6 +341,11 @@ def main():
                 secret = ui.login(profile)
                 if profile.needs_setup:
                     browser = ui.choose("Браузер при первом запуске\nFirefox ESR доступен без сети. Остальные загрузятся из Flathub. Для Tor используется Tor Browser Launcher.", BROWSERS, True)
+            if mode == "temporary":
+                secret = ui.temporary_password()
+                browser = ui.choose("Браузер на этот сеанс\nFirefox ESR уже установлен. Остальные загрузятся из сети и исчезнут после выключения.", BROWSERS, True)
+                if browser != "firefox":
+                    command += ["--memory", "8192"]
             ui.start(command, profile, secret, browser)
         notice = ui.gtk.MessageDialog(buttons=ui.gtk.ButtonsType.OK,
                                       text="Сеанс завершён. После закрытия окна безопасно извлеките флешку.")

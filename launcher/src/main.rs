@@ -8,7 +8,7 @@ use std::{
     process::{self, Command},
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Accel {
     Auto,
     Tcg,
@@ -105,9 +105,13 @@ fn drive_value(path: &Path) -> Result<String, String> {
 }
 
 fn qemu_args(opts: &Options) -> Result<Vec<String>, String> {
+    let slow = cfg!(target_os = "linux") && matches!(opts.accel, Accel::Tcg);
     let mut args = Vec::<String>::new();
     if cfg!(windows) {
         args.extend(["-L".into(), "share".into()]);
+    }
+    if matches!(opts.accel, Accel::Kvm) {
+        args.extend(["-cpu".into(), "host".into()]);
     }
     args.extend([
         "-name".into(),
@@ -138,7 +142,9 @@ fn qemu_args(opts: &Options) -> Result<Vec<String>, String> {
         "-vga".into(),
         "none".into(),
         "-device".into(),
-        if opts.graphics == Graphics::Software {
+        if slow && opts.graphics == Graphics::Software {
+            "virtio-vga,xres=1280,yres=720"
+        } else if opts.graphics == Graphics::Software {
             "virtio-vga,xres=1920,yres=1080"
         } else {
             "virtio-vga-gl,xres=1920,yres=1080"
@@ -181,6 +187,9 @@ fn qemu_args(opts: &Options) -> Result<Vec<String>, String> {
         }
         .into(),
     ]);
+    if slow {
+        args.last_mut().unwrap().push_str(" pocketos.slow=1");
+    }
     Ok(args)
 }
 
@@ -306,6 +315,17 @@ fn graphics_error(errors: &str) -> bool {
         .any(|word| lower.contains(word))
 }
 
+fn select_browser(args: &mut [String], browser: &str) -> Result<(), String> {
+    match browser {
+        "firefox" | "tor" | "chrome" | "librewolf" | "waterfox" | "brave" | "zen" => {
+            let kernel = args.last_mut().ok_or("Missing kernel arguments")?;
+            kernel.push_str(&format!(" pocketos.browser={browser}"));
+        }
+        _ => return Err("Unknown browser selection".into()),
+    }
+    Ok(())
+}
+
 fn attach_profile(args: &mut Vec<String>, pipe: &str, fresh: bool) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     if pipe != "/proc/self/fd/0" {
@@ -340,17 +360,22 @@ fn launch(opts: &Options) -> Result<(supervisor::Outcome, String, bool), String>
     let volume = supervisor::windows::Volume::capture(&opts.root)?;
     let channel = boot::BootChannel::new()?;
     let mut args = qemu_args(opts)?;
+    #[cfg(target_os = "linux")]
+    if env::var("POCKETOS_TEMP_INITRD").as_deref() == Ok("1") {
+        if env::var_os("POCKETOS_PROFILE_PIPE").is_some() {
+            return Err("Personal and temporary sessions are mutually exclusive".into());
+        }
+        let initrd = args
+            .iter()
+            .position(|v| v == "-initrd")
+            .ok_or("Missing initrd")?;
+        args[initrd + 1] = "/proc/self/fd/0".into();
+    }
+    if let Ok(browser) = env::var("POCKETOS_BROWSER") {
+        select_browser(&mut args, &browser)?;
+    }
     if let Ok(pipe) = env::var("POCKETOS_PROFILE_PIPE") {
         let fresh = env::var("POCKETOS_PROFILE_NEW").as_deref() == Ok("1");
-        if let Ok(browser) = env::var("POCKETOS_BROWSER") {
-            match browser.as_str() {
-                "firefox" | "tor" | "chrome" | "librewolf" | "waterfox" | "brave" | "zen" => {
-                    let kernel = args.last_mut().ok_or("Missing kernel arguments")?;
-                    kernel.push_str(&format!(" pocketos.browser={browser}"));
-                }
-                _ => return Err("Unknown browser selection".into()),
-            }
-        }
         attach_profile(&mut args, &pipe, fresh)?;
     }
     args.extend([
@@ -559,6 +584,33 @@ mod tests {
             .iter()
             .any(|a| a.contains("PhysicalDrive") || a == "-cdrom"));
     }
+    #[test]
+    fn browser_without_profile_does_not_attach_home() {
+        let options = parse(Vec::<String>::new(), PathBuf::from(".")).unwrap();
+        let mut args = qemu_args(&options).unwrap();
+        select_browser(&mut args, "firefox").unwrap();
+        assert!(args.last().unwrap().ends_with(" pocketos.browser=firefox"));
+        assert!(!args
+            .iter()
+            .any(|a| a.contains("profile.luks") || a.contains("pocketos.profile=")));
+        assert!(select_browser(&mut args, "bad pocketos.profile=1").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_emulation_reduces_the_framebuffer() {
+        let mut options = parse(Vec::<String>::new(), PathBuf::from(".")).unwrap();
+        options.accel = Accel::Tcg;
+        options.graphics = Graphics::Software;
+        let args = qemu_args(&options).unwrap();
+        assert!(args.iter().any(|a| a.contains("xres=1280,yres=720")));
+        assert!(args.last().unwrap().contains("pocketos.slow=1"));
+        options.accel = Accel::Kvm;
+        let fast = qemu_args(&options).unwrap();
+        assert!(fast.iter().any(|a| a == "host"));
+        assert!(!fast.last().unwrap().contains("pocketos.slow=1"));
+    }
+
     #[test]
     fn temporary_session_has_only_the_read_only_base() {
         let opts = parse(Vec::<String>::new(), PathBuf::from(".")).unwrap();

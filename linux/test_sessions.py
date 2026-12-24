@@ -14,6 +14,12 @@ class Sessions(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
 
+    def test_temporary_accepts_explicit_browser_without_private_disk(self):
+        env = session_env(None, "brave")
+        self.assertEqual(env["POCKETOS_BROWSER"], "brave")
+        self.assertNotIn("POCKETOS_PROFILE_PIPE", env)
+        self.assertNotIn("POCKETOS_PROFILE_NEW", env)
+
     def test_temporary_ignores_inherited_profile(self):
         inherited = dict(POCKETOS_PROFILE_PIPE="stale", POCKETOS_PROFILE_NEW="1",
                          POCKETOS_BROWSER="zen")

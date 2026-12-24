@@ -32,6 +32,7 @@ with zipfile.ZipFile(sys.argv[1]) as archive:
             shutil.copyfileobj(src, dst, 1024*1024)
 PY
 fi
+python3 packaging/update-linux-initrd.py "$out/system/initrd.img"
 "$out/PocketOS.sh" --doctor
 mv -T "$out" "$dest"
 echo "Готово: $dest/PocketOS.sh"
