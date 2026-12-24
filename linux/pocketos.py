@@ -145,7 +145,23 @@ class Wizard:
         self.window.set_default_size(510, -1)
         self.window.set_position(Gtk.WindowPosition.CENTER)
         self.window.set_border_width(18)
-        self.box = self.window.get_content_area()
+        self.window.fullscreen()
+        theme = Gtk.CssProvider()
+        theme.load_from_data(b"""
+        dialog.pocket { background: #1e1e2e; color: #cdd6f4; }
+        .pocket label { color: #cdd6f4; }
+        .pocket button, .pocket entry { background: #313244; color: #cdd6f4;
+            border: 1px solid #585b70; border-radius: 6px; padding: 10px; }
+        .pocket button:hover, .pocket button:focus, .pocket entry:focus {
+            background: #45475a; border-color: #89b4fa; }
+        """)
+        self.window.get_style_context().add_class("pocket")
+        Gtk.StyleContext.add_provider_for_screen(self.window.get_screen(), theme, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        # Keep the dialog's native action area alive between setup pages.
+        self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
+                           halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        self.box.set_size_request(500, -1)
+        self.window.get_content_area().pack_start(self.box, True, True, 0)
         self.box.set_spacing(12)
 
     def label(self, text):
@@ -161,10 +177,15 @@ class Wizard:
         gtk = self.gtk
         for child in self.box.get_children():
             child.destroy()
+        self.box.set_size_request(-1, -1)
+        self.box.set_halign(gtk.Align.FILL)
+        self.box.set_valign(gtk.Align.FILL)
         self.window.set_modal(False)
         self.window.set_border_width(0)
         self.box.set_spacing(0)
-        self.window.resize(1120, 670)
+        self.box.set_size_request(-1, -1)
+        self.box.set_halign(gtk.Align.FILL)
+        self.box.set_valign(gtk.Align.FILL)
         pages = gtk.Stack()
         self.box.pack_start(pages, True, True, 0)
         status = gtk.Box(orientation=gtk.Orientation.VERTICAL, spacing=14,
@@ -313,6 +334,12 @@ class Wizard:
             widget.destroy()
         return list(choices)[result - 1]
 
+    def action(self, title, response):
+        button = self.gtk.Button(label=title)
+        button.connect("clicked", lambda *_: self.window.response(response))
+        self.box.add(button)
+        return button
+
     def temporary_password(self):
         gtk = self.gtk
         self.label("Пароль блокировки экрана KDE · по желанию")
@@ -322,8 +349,8 @@ class Wizard:
         self.box.add(first)
         self.box.add(second)
         status = self.label("")
-        skip = self.window.add_button("Пропустить", gtk.ResponseType.NO)
-        submit = self.window.add_button("Далее", gtk.ResponseType.OK)
+        skip = self.action("Пропустить", gtk.ResponseType.NO)
+        submit = self.action("Далее", gtk.ResponseType.OK)
         second.connect("activate", lambda _: submit.clicked())
         self.window.show_all()
         first.grab_focus()
@@ -361,7 +388,7 @@ class Wizard:
             self.box.add(confirm)
             self.box.add(erase)
         status = self.label("")
-        submit = self.window.add_button("Создать профиль" if profile.new else "Войти", gtk.ResponseType.OK)
+        submit = self.action("Создать профиль" if profile.new else "Войти", gtk.ResponseType.OK)
         submit.set_can_default(True)
         password.connect("activate", lambda _: submit.clicked() if submit.get_sensitive() else None)
         confirm.connect("activate", lambda _: submit.clicked() if submit.get_sensitive() else None)
