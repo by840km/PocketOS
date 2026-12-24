@@ -6,6 +6,14 @@ install -m 644 /root/plasma/CatppuccinMochaBlue.colors /usr/share/color-schemes/
 install -m 644 /root/plasma/LICENSE.catppuccin /usr/share/pocketos/plasma/
 install -m 644 /root/plasma/layout.js /usr/share/pocketos/plasma/
 install -m 644 /root/plasma/wallpaper.svg /usr/share/wallpapers/PocketOS/contents/images/1920x1080.svg
+install -m 755 /root/plasma/install-browser /usr/local/bin/pocketos-browser
+cat > /etc/xdg/autostart/pocketos-browser.desktop <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=PocketOS Browser
+Exec=/usr/local/bin/pocketos-browser --autostart
+OnlyShowIn=KDE;
+EOF
 install -m 755 /root/plasma/apply-layout /usr/local/bin/pocketos-plasma-layout
 cat > /etc/sddm.conf.d/pocketos.conf <<'EOF'
 [Autologin]

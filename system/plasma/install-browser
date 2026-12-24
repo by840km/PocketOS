@@ -1,0 +1,67 @@
+#!/bin/bash
+# Run as pocket, after the launcher has handed the display to Plasma.
+set -eu
+state="$HOME/.local/state/pocketos"
+mkdir -p "$state"
+exec 9>"$state/browser.lock"
+flock -n 9 || exit 0
+if [[ -f "$state/browser.retry" ]]; then
+    [[ ${1:-} == --autostart ]] && exit 0
+    mv "$state/browser.retry" "$state/browser.pending"
+fi
+if [[ ! -s "$state/browser.pending" ]]; then
+    [[ ! -e "$state/browser.done" ]] || exit 0
+    for option in $(cat /proc/cmdline); do
+        case "$option" in
+            pocketos.browser=*) printf '%s\n' "${option#*=}" > "$state/browser.pending" ;;
+        esac
+    done
+fi
+[[ -s "$state/browser.pending" ]] || exit 0
+choice=$(cat "$state/browser.pending")
+case "$choice" in
+    firefox) desktop=firefox-esr.desktop ;;
+    tor) app=org.torproject.torbrowser-launcher ;;
+    chrome) app=com.google.Chrome ;;
+    librewolf) app=io.gitlab.librewolf-community ;;
+    waterfox) app=net.waterfox.waterfox ;;
+    brave) app=com.brave.Browser ;;
+    zen) app=app.zen_browser.zen ;;
+    *) exit 1 ;;
+esac
+for attempt in $(seq 1 120); do
+    [ -f "$XDG_RUNTIME_DIR/pocketos-layout-ready" ] && break
+    sleep 1
+done
+sleep 2
+if [[ "$choice" != firefox ]]; then
+    while ! flatpak info --user "$app" >/dev/null 2>&1; do
+        if (
+            set -o pipefail
+            (flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo &&
+             flatpak install --user --noninteractive -y flathub "$app") 2>&1 |
+                zenity --progress --pulsate --auto-close --no-cancel --title=PocketOS --text="Устанавливаем $app из Flathub…"
+        ); then
+            flatpak info --user "$app" >/dev/null 2>&1 && break
+        fi
+        if ! kdialog --title PocketOS --yesno "Установка $app не завершена. Проверьте сеть и место на личном диске. Повторить? При отказе откроется Firefox. Повторить установку можно командой pocketos-browser."; then
+            mv "$state/browser.pending" "$state/browser.retry"
+            firefox-esr 9>&- &
+            exit 0
+        fi
+    done
+    desktop="$app.desktop"
+fi
+# Tor Browser Launcher handles its own download and should not receive external links.
+if [[ "$choice" != tor ]]; then
+    kwriteconfig6 --file kdeglobals --group General --key BrowserApplication "$desktop"
+    for mime in text/html x-scheme-handler/http x-scheme-handler/https; do
+        xdg-mime default "$desktop" "$mime"
+    done
+fi
+mv "$state/browser.pending" "$state/browser.done"
+if [[ "$choice" == firefox ]]; then
+    exec firefox-esr 9>&-
+else
+    exec flatpak run --user "$app" 9>&-
+fi

@@ -8,11 +8,12 @@ use std::{
     process::{self, Command},
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Accel {
     Auto,
     Tcg,
     Whpx,
+    Kvm,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -80,8 +81,12 @@ fn parse(args: impl IntoIterator<Item = String>, default_root: PathBuf) -> Resul
                 opts.accel = match args.next().as_deref() {
                     Some("auto") => Accel::Auto,
                     Some("tcg") => Accel::Tcg,
-                    Some("whpx") => Accel::Whpx,
-                    _ => return Err("Use --accel auto, tcg or whpx".into()),
+                    Some("whpx") if cfg!(windows) => Accel::Whpx,
+                    Some("kvm") if cfg!(target_os = "linux") => Accel::Kvm,
+                    _ => return Err(
+                        "Use --accel auto, tcg or the host accelerator (Linux: kvm, Windows: whpx)"
+                            .into(),
+                    ),
                 }
             }
             _ => return Err(format!("Unknown argument: {arg}")),
@@ -100,9 +105,15 @@ fn drive_value(path: &Path) -> Result<String, String> {
 }
 
 fn qemu_args(opts: &Options) -> Result<Vec<String>, String> {
-    Ok(vec![
-        "-L".into(),
-        "share".into(),
+    let slow = cfg!(target_os = "linux") && matches!(opts.accel, Accel::Tcg);
+    let mut args = Vec::<String>::new();
+    if cfg!(windows) {
+        args.extend(["-L".into(), "share".into()]);
+    }
+    if matches!(opts.accel, Accel::Kvm) {
+        args.extend(["-cpu".into(), "host".into()]);
+    }
+    args.extend([
         "-name".into(),
         "PocketOS".into(),
         "-nodefaults".into(),
@@ -115,7 +126,9 @@ fn qemu_args(opts: &Options) -> Result<Vec<String>, String> {
         format!(
             "q35,accel={}",
             match opts.accel {
+                Accel::Auto if cfg!(target_os = "linux") => "kvm:tcg",
                 Accel::Auto => "whpx:tcg",
+                Accel::Kvm => "kvm",
                 Accel::Tcg => "tcg",
                 Accel::Whpx => "whpx",
             }
@@ -129,7 +142,9 @@ fn qemu_args(opts: &Options) -> Result<Vec<String>, String> {
         "-vga".into(),
         "none".into(),
         "-device".into(),
-        if opts.graphics == Graphics::Software {
+        if slow && opts.graphics == Graphics::Software {
+            "virtio-vga,xres=1280,yres=720"
+        } else if opts.graphics == Graphics::Software {
             "virtio-vga,xres=1920,yres=1080"
         } else {
             "virtio-vga-gl,xres=1920,yres=1080"
@@ -137,9 +152,17 @@ fn qemu_args(opts: &Options) -> Result<Vec<String>, String> {
         .into(),
         "-display".into(),
         if opts.graphics == Graphics::Software {
-            "sdl,gl=off"
+            if cfg!(target_os = "linux") {
+                "gtk,gl=off"
+            } else {
+                "sdl,gl=off"
+            }
         } else {
-            "sdl,gl=on"
+            if cfg!(target_os = "linux") {
+                "gtk,gl=on"
+            } else {
+                "sdl,gl=on"
+            }
         }
         .into(),
         "-device".into(),
@@ -163,21 +186,44 @@ fn qemu_args(opts: &Options) -> Result<Vec<String>, String> {
             "console=ttyS0,115200 console=tty0 rw quiet loglevel=3 pocketos.gfx=3d"
         }
         .into(),
-    ])
+    ]);
+    if slow {
+        args.last_mut().unwrap().push_str(" pocketos.slow=1");
+    }
+    Ok(args)
+}
+
+fn emulator(root: &Path) -> PathBuf {
+    if cfg!(target_os = "linux") {
+        PathBuf::from("qemu-system-x86_64")
+    } else {
+        root.join("qemu/qemu-system-x86_64.exe")
+    }
 }
 
 fn missing(root: &Path) -> Vec<PathBuf> {
-    [
-        "qemu/qemu-system-x86_64.exe",
-        "qemu/share/bios-256k.bin",
+    let mut files = vec![
         "system/pocketos.qcow2",
         "system/vmlinuz",
         "system/initrd.img",
-    ]
-    .iter()
-    .map(|p| root.join(p))
-    .filter(|p| !p.is_file() || fs::metadata(p).map(|m| m.len() == 0).unwrap_or(true))
-    .collect()
+    ];
+    if cfg!(windows) {
+        files.extend(["qemu/qemu-system-x86_64.exe", "qemu/share/bios-256k.bin"]);
+    }
+    let mut absent: Vec<PathBuf> = files
+        .iter()
+        .map(|p| root.join(p))
+        .filter(|p| !p.is_file() || fs::metadata(p).map(|m| m.len() == 0).unwrap_or(true))
+        .collect();
+    if cfg!(target_os = "linux")
+        && Command::new(emulator(root))
+            .arg("--version")
+            .output()
+            .map_or(true, |r| !r.status.success())
+    {
+        absent.push(emulator(root));
+    }
+    absent
 }
 
 fn run() -> Result<(), String> {
@@ -203,15 +249,20 @@ fn run() -> Result<(), String> {
         if !absent.is_empty() {
             return Err("Runtime incomplete. See docs/BUILD.md.".into());
         }
-        println!("Required files present. Hardware, DLLs and guest boot still need validation.");
+        println!("System files and emulator found. Guest boot has not been tested by doctor.");
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
+    let opts = Options {
+        graphics: match opts.graphics {
+            Graphics::Auto => Graphics::Software,
+            explicit => explicit,
+        },
+        ..opts
+    };
     let args = qemu_args(&opts)?;
     if opts.action == "plan" {
-        println!(
-            "Executable: {}",
-            opts.root.join("qemu/qemu-system-x86_64.exe").display()
-        );
+        println!("Executable: {}", emulator(&opts.root).display());
         for arg in args {
             println!("ARG: {arg}");
         }
@@ -220,8 +271,8 @@ fn run() -> Result<(), String> {
     if !absent.is_empty() {
         return Err("Cannot start: required runtime files are missing".into());
     }
-    if !cfg!(target_os = "windows") {
-        return Err("This launcher targets Windows hosts".into());
+    if !cfg!(any(windows, target_os = "linux")) {
+        return Err("Unsupported PocketOS host".into());
     }
     let mut graphics = opts.graphics;
     loop {
@@ -264,11 +315,101 @@ fn graphics_error(errors: &str) -> bool {
         .any(|word| lower.contains(word))
 }
 
+fn select_browser(args: &mut [String], browser: &str) -> Result<(), String> {
+    match browser {
+        "firefox" | "tor" | "chrome" | "librewolf" | "waterfox" | "brave" | "zen" => {
+            let kernel = args.last_mut().ok_or("Missing kernel arguments")?;
+            kernel.push_str(&format!(" pocketos.browser={browser}"));
+        }
+        _ => return Err("Unknown browser selection".into()),
+    }
+    Ok(())
+}
+
+fn attach_profile(args: &mut Vec<String>, pipe: &str, fresh: bool) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    if pipe != "/proc/self/fd/0" {
+        return Err("Invalid profile descriptor".into());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let id = pipe
+        .strip_prefix(r"\\.\pipe\PocketOS-")
+        .ok_or("Invalid profile pipe")?;
+    #[cfg(not(target_os = "linux"))]
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid profile pipe".into());
+    }
+    let cmdline = args.last_mut().ok_or("Missing kernel arguments")?;
+    cmdline.push_str(" pocketos.profile=1");
+    if fresh {
+        cmdline.push_str(" pocketos.initialize=1");
+    }
+    args.extend([
+        "-object".into(),
+        format!("secret,id=profile,file={pipe}"),
+        "-drive".into(),
+        "file=../profile.luks,format=luks,key-secret=profile,if=none,id=home".into(),
+        "-device".into(),
+        "virtio-blk-pci,drive=home,serial=PocketOSHome".into(),
+    ]);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn embed_display(args: &mut Vec<String>, directory: &Path) -> Result<(), String> {
+    let path = directory.to_str().ok_or("Invalid display directory")?;
+    if !directory.is_absolute() || path.contains(',') || path.len() > 90 {
+        return Err("Invalid local display path".into());
+    }
+    let display = args
+        .iter()
+        .position(|v| v == "-display")
+        .ok_or("Missing display option")?;
+    args[display + 1] = "none".into();
+    args.extend([
+        "-vnc".into(),
+        format!("unix:{path}/screen"),
+        "-qmp".into(),
+        format!("unix:{path}/control,server=on,wait=off"),
+    ]);
+    Ok(())
+}
+
 fn launch(opts: &Options) -> Result<(supervisor::Outcome, String, bool), String> {
     #[cfg(windows)]
     let volume = supervisor::windows::Volume::capture(&opts.root)?;
     let channel = boot::BootChannel::new()?;
     let mut args = qemu_args(opts)?;
+    #[cfg(target_os = "linux")]
+    if let Ok(path) = env::var("POCKETOS_ADMIN_INITRD") {
+        let (pid, fd) = path.strip_prefix("/proc/").and_then(|v| v.split_once("/fd/"))
+            .ok_or("Invalid guest RAM image")?;
+        if pid.parse::<u32>().is_err() || fd.parse::<u32>().is_err()
+            || env::var_os("POCKETOS_PROFILE_PIPE").is_none()
+            || env::var_os("POCKETOS_TEMP_INITRD").is_some() {
+            return Err("Invalid personal session RAM image".into());
+        }
+        let index = args.iter().position(|v| v == "-initrd").ok_or("Missing initrd")?;
+        args[index+1] = path;
+    }
+    #[cfg(target_os = "linux")]
+    if env::var("POCKETOS_TEMP_INITRD").as_deref() == Ok("1") {
+        if env::var_os("POCKETOS_PROFILE_PIPE").is_some() {
+            return Err("Personal and temporary sessions are mutually exclusive".into());
+        }
+        let initrd = args
+            .iter()
+            .position(|v| v == "-initrd")
+            .ok_or("Missing initrd")?;
+        args[initrd + 1] = "/proc/self/fd/0".into();
+    }
+    if let Ok(browser) = env::var("POCKETOS_BROWSER") {
+        select_browser(&mut args, &browser)?;
+    }
+    if let Ok(pipe) = env::var("POCKETOS_PROFILE_PIPE") {
+        let fresh = env::var("POCKETOS_PROFILE_NEW").as_deref() == Ok("1");
+        attach_profile(&mut args, &pipe, fresh)?;
+    }
     args.extend([
         "-chardev".into(),
         format!("socket,id=boot,host=127.0.0.1,port={}", channel.port),
@@ -276,9 +417,43 @@ fn launch(opts: &Options) -> Result<(supervisor::Outcome, String, bool), String>
         "chardev:boot".into(),
     ]);
     println!("UI:START");
-    let mut child = Command::new(opts.root.join("qemu/qemu-system-x86_64.exe"))
+    #[cfg(target_os = "linux")]
+    let media = fs::metadata(&opts.root).map_err(|e| e.to_string())?;
+    let mut command = Command::new(emulator(&opts.root));
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // A killed launcher must not leave the writable guest running on its own.
+        let parent = process::id();
+        unsafe {
+            command.pre_exec(move || {
+                extern "C" {
+                    fn prctl(option: i32, arg: usize, arg3: usize, arg4: usize, arg5: usize)
+                        -> i32;
+                    fn getppid() -> i32;
+                }
+                // PR_SET_PDEATHSIG, SIGKILL. Only async-signal-safe work after fork.
+                if prctl(1, 9, 0, 0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if getppid() as u32 != parent {
+                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(directory) = env::var_os("POCKETOS_EMBED_DIR") {
+        embed_display(&mut args, Path::new(&directory))?;
+    }
+    let mut child = command
         .args(args)
-        .current_dir(opts.root.join("qemu"))
+        .current_dir(opts.root.join(if cfg!(target_os = "linux") {
+            "system"
+        } else {
+            "qemu"
+        }))
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("Could not start QEMU: {e}"))?;
@@ -308,10 +483,12 @@ fn launch(opts: &Options) -> Result<(supervisor::Outcome, String, bool), String>
     });
     let mut last_stage = String::from("START");
     let mut ready = false;
+    let mut profile_ready = env::var_os("POCKETOS_PROFILE_PIPE").is_none();
     let mut desktop_ready = false;
     let mut timeout = false;
     let mut failed = false;
     let start = std::time::Instant::now();
+    #[cfg(windows)]
     let pid = child.id();
     let outcome = supervisor::supervise(
         &mut child,
@@ -320,9 +497,26 @@ fn launch(opts: &Options) -> Result<(supervisor::Outcome, String, bool), String>
             if !volume.present() {
                 return false;
             }
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if !fs::metadata(&opts.root)
+                    .is_ok_and(|m| m.dev() == media.dev() && m.ino() == media.ino())
+                {
+                    return false;
+                }
+            }
             while let Ok(stage) = channel.events.try_recv() {
                 last_stage = stage.clone();
                 match stage.as_str() {
+                    "PROFILE" => {
+                        profile_ready = true;
+                        println!("UI:PROFILE");
+                    }
+                    "READY" if !profile_ready => {
+                        failed = true;
+                        println!("UI:ERROR:profile-initrd-required");
+                    }
                     "READY" => {
                         desktop_ready = true;
                     }
@@ -335,6 +529,11 @@ fn launch(opts: &Options) -> Result<(supervisor::Outcome, String, bool), String>
             }
             #[cfg(windows)]
             if desktop_ready && !ready && boot::window(pid, true) {
+                ready = true;
+                println!("UI:READY");
+            }
+            #[cfg(target_os = "linux")]
+            if desktop_ready && !ready {
                 ready = true;
                 println!("UI:READY");
             }
@@ -422,13 +621,97 @@ mod tests {
             .any(|a| a.contains("PhysicalDrive") || a == "-cdrom"));
     }
     #[test]
+    fn browser_without_profile_does_not_attach_home() {
+        let options = parse(Vec::<String>::new(), PathBuf::from(".")).unwrap();
+        let mut args = qemu_args(&options).unwrap();
+        select_browser(&mut args, "firefox").unwrap();
+        assert!(args.last().unwrap().ends_with(" pocketos.browser=firefox"));
+        assert!(!args
+            .iter()
+            .any(|a| a.contains("profile.luks") || a.contains("pocketos.profile=")));
+        assert!(select_browser(&mut args, "bad pocketos.profile=1").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn embedded_linux_desktop_uses_only_private_unix_sockets() {
+        let options = parse(Vec::<String>::new(), PathBuf::from(".")).unwrap();
+        let mut args = qemu_args(&options).unwrap();
+        embed_display(&mut args, Path::new("/tmp/pocketos-test")).unwrap();
+        assert!(args
+            .windows(2)
+            .any(|p| p[0] == "-display" && p[1] == "none"));
+        assert!(args.iter().any(|a| a == "unix:/tmp/pocketos-test/screen"));
+        assert!(args
+            .iter()
+            .any(|a| a == "unix:/tmp/pocketos-test/control,server=on,wait=off"));
+        assert!(!args.iter().any(|a| a.starts_with("gtk,")));
+        assert!(embed_display(&mut args, Path::new("not-local")).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_emulation_reduces_the_framebuffer() {
+        let mut options = parse(Vec::<String>::new(), PathBuf::from(".")).unwrap();
+        options.accel = Accel::Tcg;
+        options.graphics = Graphics::Software;
+        let args = qemu_args(&options).unwrap();
+        assert!(args.iter().any(|a| a.contains("xres=1280,yres=720")));
+        assert!(args.last().unwrap().contains("pocketos.slow=1"));
+        options.accel = Accel::Kvm;
+        let fast = qemu_args(&options).unwrap();
+        assert!(fast.iter().any(|a| a == "host"));
+        assert!(!fast.last().unwrap().contains("pocketos.slow=1"));
+    }
+
+    #[test]
+    fn temporary_session_has_only_the_read_only_base() {
+        let opts = parse(Vec::<String>::new(), PathBuf::from(".")).unwrap();
+        let args = qemu_args(&opts).unwrap();
+        assert_eq!(args.iter().filter(|arg| *arg == "-drive").count(), 1);
+        assert!(args
+            .iter()
+            .any(|arg| arg.ends_with("if=virtio,readonly=on")));
+        assert!(!args.iter().any(|arg| {
+            arg.contains("profile.luks")
+                || arg.contains("pocketos.profile=")
+                || arg.contains("pocketos.initialize=")
+                || arg.contains("pocketos.browser=")
+                || arg.contains("PocketOSHome")
+        }));
+    }
+
+    #[test]
     fn auto_acceleration_has_software_fallback() {
         let opts = parse(Vec::<String>::new(), PathBuf::from(".")).unwrap();
-        assert!(qemu_args(&opts)
-            .unwrap()
-            .iter()
-            .any(|a| a == "q35,accel=whpx:tcg"));
+        assert!(qemu_args(&opts).unwrap().iter().any(|a| a
+            == if cfg!(target_os = "linux") {
+                "q35,accel=kvm:tcg"
+            } else {
+                "q35,accel=whpx:tcg"
+            }));
     }
+    #[test]
+    fn profile_uses_a_pipe_and_only_initializes_new_disks() {
+        let options = parse(Vec::<String>::new(), PathBuf::from(".")).unwrap();
+        for fresh in [true, false] {
+            let mut args = qemu_args(&options).unwrap();
+            #[cfg(target_os = "linux")]
+            let pipe = "/proc/self/fd/0";
+            #[cfg(not(target_os = "linux"))]
+            let pipe = r"\\.\pipe\PocketOS-1234567890abcdef1234567890abcdef";
+            attach_profile(&mut args, pipe, fresh).unwrap();
+            let kernel = &args[args.iter().position(|v| v == "-append").unwrap() + 1];
+            assert!(kernel.contains("pocketos.profile=1"));
+            assert_eq!(kernel.contains("pocketos.initialize=1"), fresh);
+            assert!(args.contains(&format!("secret,id=profile,file={pipe}")));
+            assert!(args
+                .iter()
+                .any(|arg| arg.contains("format=luks,key-secret=profile")));
+        }
+        assert!(attach_profile(&mut qemu_args(&options).unwrap(), "bad,pipe", true).is_err());
+    }
+
     #[test]
     fn software_profile_is_explicit_and_does_not_request_3d() {
         let opts = parse(
@@ -437,7 +720,12 @@ mod tests {
         )
         .unwrap();
         let args = qemu_args(&opts).unwrap();
-        assert!(args.iter().any(|a| a == "sdl,gl=off"));
+        assert!(args.iter().any(|a| a
+            == if cfg!(target_os = "linux") {
+                "gtk,gl=off"
+            } else {
+                "sdl,gl=off"
+            }));
         assert!(!args
             .iter()
             .any(|a| a.contains("virtio-vga-gl") || a.contains("pocketos.gfx=3d")));

@@ -10,8 +10,26 @@ depmod -a || fail depmod
 for module in virtio_pci virtio_blk virtio_rng ext4 overlay; do
     modprobe "$module" || fail "$module"
 done
+# QEMU can enumerate the explicit home device before the implicit base drive.
+base=/dev/vda1
+home_disk=
+case " $(cat /proc/cmdline) " in
+    *" pocketos.profile=1 "*)
+        for n in 1 2 3 4 5 6 7 8 9 10; do
+            for disk in vda vdb; do
+                [ -b "/dev/$disk" ] || continue
+                [ "$(cat "/sys/block/$disk/serial" 2>/dev/null)" = PocketOSHome ] || continue
+                home_disk=/dev/$disk
+                if [ "$disk" = vda ]; then base=/dev/vdb1; fi
+            done
+            [ -n "$home_disk" ] && break
+            sleep 1
+        done
+        [ -n "$home_disk" ] || fail profile-identity
+        ;;
+esac
 for n in 1 2 3 4 5 6 7 8 9 10; do
-    [ -b /dev/vda1 ] && break
+    [ -b "$base" ] && break
     sleep 1
 done
 mkdir -p /lower /cow /newroot
@@ -20,11 +38,17 @@ case " $(cat /proc/cmdline) " in
     *" pocketos.build=rw "*) [ -s /pocketos-debug-key ] && build_rw=true ;;
 esac
 if $build_rw; then
-mount -t ext4 -o rw /dev/vda1 /newroot || fail build-root
+mount -t ext4 -o rw "$base" /newroot || fail build-root
 else
-mount -t ext4 -o ro,noload /dev/vda1 /lower || fail lower
+mount -t ext4 -o ro,noload "$base" /lower || fail lower
 printf "POCKETOS:ROOT\n" > /dev/ttyS0 2>/dev/null || true
-mount -t tmpfs -o size=1024m,mode=0755 tmpfs /cow || fail tmpfs
+# Flatpak downloads and runtimes need a larger volatile upper layer than Firefox.
+cow_size=1024m
+case " $(cat /proc/cmdline) " in
+    *" pocketos.profile=1 "*|*" pocketos.browser=firefox "*) ;;
+    *" pocketos.browser="*) cow_size=4096m ;;
+esac
+mount -t tmpfs -o size=$cow_size,mode=0755 tmpfs /cow || fail tmpfs
 mkdir -p /cow/upper /cow/work
 mount -t overlay overlay -o lowerdir=/lower,upperdir=/cow/upper,workdir=/cow/work /newroot || fail overlay
 fi
@@ -48,12 +72,60 @@ mkdir -p /newroot/home/pocket/.config
 # its own fixed colors and would leave the panel gray.
 printf '[Theme]\nname=default\n' > /newroot/home/pocket/.config/plasmarc
 chown 1000 /newroot/home/pocket/.config/plasmarc
+case " $(cat /proc/cmdline) " in
+    *" pocketos.profile=1 "*)
+        mount --bind /dev /newroot/dev || fail profile-dev
+        mount --bind /proc /newroot/proc || fail profile-proc
+        case " $(cat /proc/cmdline) " in
+            *" pocketos.initialize=1 "*)
+                # A graphics retry can revisit an already initialized disk.
+                if chroot /newroot /usr/sbin/blkid -p "$home_disk"; then
+                    : # Existing filesystem: never reformat on a retry.
+                else
+                    [ "$?" = 2 ] || fail profile-probe
+                    chroot /newroot /usr/sbin/mkfs.ext4 -q -E nodiscard -L PocketHome "$home_disk" || fail profile-format
+                    mkdir -p /newroot/mnt
+                    mount -t ext4 "$home_disk" /newroot/mnt || fail profile-seed
+                    chroot /newroot /usr/bin/cp -a /home/pocket/. /mnt/ || fail profile-copy
+                    chroot /newroot /usr/bin/chown 1000:1000 /mnt || fail profile-owner
+                    umount /newroot/mnt || fail profile-flush
+                fi
+                ;;
+        esac
+        umount /newroot/proc || fail profile-proc-release
+        umount /newroot/dev || fail profile-dev-release
+        mount -t ext4 -o nodev,nosuid "$home_disk" /newroot/home/pocket || fail profile-mount
+        printf 'POCKETOS:PROFILE\n' > /dev/ttyS0
+        ;;
+esac
 for unit in apt-daily.timer apt-daily-upgrade.timer; do
     ln -sf /dev/null "/newroot/etc/systemd/system/$unit"
 done
 mkdir -p /newroot/usr/local/bin
 cp /pocketos-plasma-layout /newroot/usr/local/bin/pocketos-plasma-layout
 chmod 755 /newroot/usr/local/bin/pocketos-plasma-layout
+# Optional lock-screen password for the volatile Plasma account only.
+if [ -s /pocketos-session ] && [ -z "$home_disk" ]; then
+    printf 'pocket:%s\n' "$(cat /pocketos-session)" | chroot /newroot /usr/sbin/chpasswd -e || fail session-password
+    rm -f /pocketos-session
+fi
+# Only the disposable guest overlay gets this per-session administrator password.
+if [ -s /pocketos-admin ]; then
+    printf 'root:%s\n' "$(cat /pocketos-admin)" | chroot /newroot /usr/sbin/chpasswd -e || fail admin-password
+    rm -f /pocketos-admin
+    mkdir -p /newroot/etc/sudoers.d
+    printf 'Defaults:pocket rootpw, timestamp_timeout=0\npocket ALL=(root) PASSWD: ALL\n' > /newroot/etc/sudoers.d/90-pocketos
+    chmod 0440 /newroot/etc/sudoers.d/90-pocketos
+fi
+# A software-emulated CPU is very slow at compositing full-HD Plasma frames.
+case " $(cat /proc/cmdline) " in
+    *" pocketos.slow=1 "*)
+        mkdir -p /newroot/etc/xdg /newroot/etc/profile.d
+        printf '\n[Compositing]\nEnabled=false\n' >> /newroot/etc/xdg/kwinrc
+        printf '\n[KDE]\nAnimationDurationFactor=0\n' >> /newroot/etc/xdg/kdeglobals
+        printf 'export KWIN_COMPOSE=N\nexport LP_NUM_THREADS=2\n' > /newroot/etc/profile.d/pocketos-tcg.sh
+        ;;
+esac
 # Report actual Plasma readiness through the private virtual serial link.
 mkdir -p /newroot/usr/local/bin /newroot/etc/systemd/system/graphical.target.wants
 cat > /newroot/usr/local/bin/pocketos-ready <<'READY_SCRIPT'
