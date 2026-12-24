@@ -22,3 +22,5 @@ profile-*.luks
 profile.dat
 profile.dat.*
 profile.lock
+
+/PocketOS-*-usb.zip
