@@ -15,3 +15,10 @@ __pycache__/
 
 docs/evidence/
 docs/STATUS*.md
+
+# Local personal disk and login state
+profile.luks
+profile-*.luks
+profile.dat
+profile.dat.*
+profile.lock

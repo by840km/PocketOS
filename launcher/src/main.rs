@@ -264,11 +264,47 @@ fn graphics_error(errors: &str) -> bool {
         .any(|word| lower.contains(word))
 }
 
+fn attach_profile(args: &mut Vec<String>, pipe: &str, fresh: bool) -> Result<(), String> {
+    let id = pipe
+        .strip_prefix(r"\\.\pipe\PocketOS-")
+        .ok_or("Invalid profile pipe")?;
+    if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid profile pipe".into());
+    }
+    let cmdline = args.last_mut().ok_or("Missing kernel arguments")?;
+    cmdline.push_str(" pocketos.profile=1");
+    if fresh {
+        cmdline.push_str(" pocketos.initialize=1");
+    }
+    args.extend([
+        "-object".into(),
+        format!("secret,id=profile,file={pipe}"),
+        "-drive".into(),
+        "file=../profile.luks,format=luks,key-secret=profile,if=none,id=home".into(),
+        "-device".into(),
+        "virtio-blk-pci,drive=home,serial=PocketOSHome".into(),
+    ]);
+    Ok(())
+}
+
 fn launch(opts: &Options) -> Result<(supervisor::Outcome, String, bool), String> {
     #[cfg(windows)]
     let volume = supervisor::windows::Volume::capture(&opts.root)?;
     let channel = boot::BootChannel::new()?;
     let mut args = qemu_args(opts)?;
+    if let Ok(pipe) = env::var("POCKETOS_PROFILE_PIPE") {
+        let fresh = env::var("POCKETOS_PROFILE_NEW").as_deref() == Ok("1");
+        if let Ok(browser) = env::var("POCKETOS_BROWSER") {
+            match browser.as_str() {
+                "firefox" | "tor" | "chrome" | "librewolf" | "waterfox" | "brave" | "zen" => {
+                    let kernel = args.last_mut().ok_or("Missing kernel arguments")?;
+                    kernel.push_str(&format!(" pocketos.browser={browser}"));
+                }
+                _ => return Err("Unknown browser selection".into()),
+            }
+        }
+        attach_profile(&mut args, &pipe, fresh)?;
+    }
     args.extend([
         "-chardev".into(),
         format!("socket,id=boot,host=127.0.0.1,port={}", channel.port),
@@ -308,6 +344,7 @@ fn launch(opts: &Options) -> Result<(supervisor::Outcome, String, bool), String>
     });
     let mut last_stage = String::from("START");
     let mut ready = false;
+    let mut profile_ready = env::var_os("POCKETOS_PROFILE_PIPE").is_none();
     let mut desktop_ready = false;
     let mut timeout = false;
     let mut failed = false;
@@ -323,6 +360,14 @@ fn launch(opts: &Options) -> Result<(supervisor::Outcome, String, bool), String>
             while let Ok(stage) = channel.events.try_recv() {
                 last_stage = stage.clone();
                 match stage.as_str() {
+                    "PROFILE" => {
+                        profile_ready = true;
+                        println!("UI:PROFILE");
+                    }
+                    "READY" if !profile_ready => {
+                        failed = true;
+                        println!("UI:ERROR:profile-initrd-required");
+                    }
                     "READY" => {
                         desktop_ready = true;
                     }
@@ -422,6 +467,21 @@ mod tests {
             .any(|a| a.contains("PhysicalDrive") || a == "-cdrom"));
     }
     #[test]
+    fn temporary_session_has_only_the_read_only_base() {
+        let opts = parse(Vec::<String>::new(), PathBuf::from(".")).unwrap();
+        let args = qemu_args(&opts).unwrap();
+        assert_eq!(args.iter().filter(|arg| *arg == "-drive").count(), 1);
+        assert!(args.iter().any(|arg| arg.ends_with("if=virtio,readonly=on")));
+        assert!(!args.iter().any(|arg| {
+            arg.contains("profile.luks")
+                || arg.contains("pocketos.profile=")
+                || arg.contains("pocketos.initialize=")
+                || arg.contains("pocketos.browser=")
+                || arg.contains("PocketOSHome")
+        }));
+    }
+
+    #[test]
     fn auto_acceleration_has_software_fallback() {
         let opts = parse(Vec::<String>::new(), PathBuf::from(".")).unwrap();
         assert!(qemu_args(&opts)
@@ -429,6 +489,24 @@ mod tests {
             .iter()
             .any(|a| a == "q35,accel=whpx:tcg"));
     }
+    #[test]
+    fn profile_uses_a_pipe_and_only_initializes_new_disks() {
+        let options = parse(Vec::<String>::new(), PathBuf::from(".")).unwrap();
+        for fresh in [true, false] {
+            let mut args = qemu_args(&options).unwrap();
+            let pipe = r"\\.\pipe\PocketOS-1234567890abcdef1234567890abcdef";
+            attach_profile(&mut args, pipe, fresh).unwrap();
+            let kernel = &args[args.iter().position(|v| v == "-append").unwrap() + 1];
+            assert!(kernel.contains("pocketos.profile=1"));
+            assert_eq!(kernel.contains("pocketos.initialize=1"), fresh);
+            assert!(args.contains(&format!("secret,id=profile,file={pipe}")));
+            assert!(args
+                .iter()
+                .any(|arg| arg.contains("format=luks,key-secret=profile")));
+        }
+        assert!(attach_profile(&mut qemu_args(&options).unwrap(), "bad,pipe", true).is_err());
+    }
+
     #[test]
     fn software_profile_is_explicit_and_does_not_request_3d() {
         let opts = parse(
