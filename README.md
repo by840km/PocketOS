@@ -56,9 +56,9 @@ cargo test --workspace --offline
 
 ## Скачать beta
 
-[Скачать PocketOS Beta ZIP (1,8 ГБ)](https://github.com/by840km/PocketOS/releases/download/v0.4.0-beta.1/PocketOS-0.4.0-beta.1-usb.zip) — открытая загрузка без входа в GitHub.
+[Скачать PocketOS 0.4.0-beta.2 USB ZIP](https://github.com/wada19/PocketOS/releases/download/v0.4.0-beta.2/PocketOS-0.4.0-beta.2-usb.zip) — открытая загрузка без входа в GitHub.
 
-[Релизы с ZIP](https://github.com/by840km/PocketOS/releases). Установщика нет.
+[Релизы с ZIP](https://github.com/wada19/PocketOS/releases). Установщика нет.
 
 1. Распаковать ZIP на USB с exFAT или NTFS (после распаковки оставьте минимум 4 ГиБ свободного места).
 2. Открыть PocketOS/PocketOS.exe на флешке из Windows x64.

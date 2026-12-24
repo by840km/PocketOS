@@ -1,6 +1,6 @@
 # PocketOS direct boot / RAM root
 
-The base QCOW2 is read-only. OverlayFS upper/work live in a 1 GiB tmpfs; all session changes disappear at shutdown. Persistent profiles and cloud synchronization are not implemented.
+The base QCOW2 is read-only. OverlayFS upper/work live in a 1 GiB tmpfs; system changes in this overlay disappear at shutdown. Personal sessions mount a separate LUKS-backed virtio disk identified by its PocketOSHome serial at /home/pocket. Temporary sessions use only the RAM overlay.
 
 Build with Python 3: `python build.py installer-initrd.gz kernel-data.tar output-directory [debug-public-key]`. Inputs are verified against `sources.lock.json`. Extract the pinned kernel .deb to obtain data.tar. The builder includes bootstrap tools/shared libraries and only the boot module dependency closure (including ext4 CRC32C providers), rather than two complete kernel module trees. Modules matching the kernel must also be installed in the guest root. Copy output vmlinuz/initrd.img beside system/pocketos.qcow2 after successful completion.
 

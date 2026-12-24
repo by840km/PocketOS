@@ -10,8 +10,26 @@ depmod -a || fail depmod
 for module in virtio_pci virtio_blk virtio_rng ext4 overlay; do
     modprobe "$module" || fail "$module"
 done
+# QEMU can enumerate the explicit home device before the implicit base drive.
+base=/dev/vda1
+home_disk=
+case " $(cat /proc/cmdline) " in
+    *" pocketos.profile=1 "*)
+        for n in 1 2 3 4 5 6 7 8 9 10; do
+            for disk in vda vdb; do
+                [ -b "/dev/$disk" ] || continue
+                [ "$(cat "/sys/block/$disk/serial" 2>/dev/null)" = PocketOSHome ] || continue
+                home_disk=/dev/$disk
+                if [ "$disk" = vda ]; then base=/dev/vdb1; fi
+            done
+            [ -n "$home_disk" ] && break
+            sleep 1
+        done
+        [ -n "$home_disk" ] || fail profile-identity
+        ;;
+esac
 for n in 1 2 3 4 5 6 7 8 9 10; do
-    [ -b /dev/vda1 ] && break
+    [ -b "$base" ] && break
     sleep 1
 done
 mkdir -p /lower /cow /newroot
@@ -20,9 +38,9 @@ case " $(cat /proc/cmdline) " in
     *" pocketos.build=rw "*) [ -s /pocketos-debug-key ] && build_rw=true ;;
 esac
 if $build_rw; then
-mount -t ext4 -o rw /dev/vda1 /newroot || fail build-root
+mount -t ext4 -o rw "$base" /newroot || fail build-root
 else
-mount -t ext4 -o ro,noload /dev/vda1 /lower || fail lower
+mount -t ext4 -o ro,noload "$base" /lower || fail lower
 printf "POCKETOS:ROOT\n" > /dev/ttyS0 2>/dev/null || true
 mount -t tmpfs -o size=1024m,mode=0755 tmpfs /cow || fail tmpfs
 mkdir -p /cow/upper /cow/work
@@ -50,21 +68,18 @@ printf '[Theme]\nname=default\n' > /newroot/home/pocket/.config/plasmarc
 chown 1000 /newroot/home/pocket/.config/plasmarc
 case " $(cat /proc/cmdline) " in
     *" pocketos.profile=1 "*)
-        # Only the second virtio disk supplied by the profile launcher is writable.
-        [ -b /dev/vdb ] || fail profile-missing
-        [ "$(cat /sys/block/vdb/serial)" = PocketOSHome ] || fail profile-identity
         mount --bind /dev /newroot/dev || fail profile-dev
         mount --bind /proc /newroot/proc || fail profile-proc
         case " $(cat /proc/cmdline) " in
             *" pocketos.initialize=1 "*)
                 # A graphics retry can revisit an already initialized disk.
-                if chroot /newroot /usr/sbin/blkid -p /dev/vdb; then
+                if chroot /newroot /usr/sbin/blkid -p "$home_disk"; then
                     : # Existing filesystem: never reformat on a retry.
                 else
                     [ "$?" = 2 ] || fail profile-probe
-                    chroot /newroot /usr/sbin/mkfs.ext4 -q -E nodiscard -L PocketHome /dev/vdb || fail profile-format
+                    chroot /newroot /usr/sbin/mkfs.ext4 -q -E nodiscard -L PocketHome "$home_disk" || fail profile-format
                     mkdir -p /newroot/mnt
-                    mount -t ext4 /dev/vdb /newroot/mnt || fail profile-seed
+                    mount -t ext4 "$home_disk" /newroot/mnt || fail profile-seed
                     chroot /newroot /usr/bin/cp -a /home/pocket/. /mnt/ || fail profile-copy
                     chroot /newroot /usr/bin/chown 1000:1000 /mnt || fail profile-owner
                     umount /newroot/mnt || fail profile-flush
@@ -73,7 +88,7 @@ case " $(cat /proc/cmdline) " in
         esac
         umount /newroot/proc || fail profile-proc-release
         umount /newroot/dev || fail profile-dev-release
-        mount -t ext4 -o nodev,nosuid /dev/vdb /newroot/home/pocket || fail profile-mount
+        mount -t ext4 -o nodev,nosuid "$home_disk" /newroot/home/pocket || fail profile-mount
         printf 'POCKETOS:PROFILE\n' > /dev/ttyS0
         ;;
 esac
