@@ -46,7 +46,7 @@ def kvm_status():
 
 def session_env(personal, browser=None):
     env = os.environ.copy()
-    for name in ("POCKETOS_EMBED_DIR", "POCKETOS_TEMP_INITRD", "POCKETOS_PROFILE_PIPE", "POCKETOS_PROFILE_NEW", "POCKETOS_BROWSER"):
+    for name in ("POCKETOS_ADMIN_INITRD", "POCKETOS_EMBED_DIR", "POCKETOS_TEMP_INITRD", "POCKETOS_PROFILE_PIPE", "POCKETOS_PROFILE_NEW", "POCKETOS_BROWSER"):
         env.pop(name, None)
     if personal:
         env["POCKETOS_PROFILE_PIPE"] = KEY_FILE
@@ -56,14 +56,21 @@ def session_env(personal, browser=None):
     return env
 
 
-def ram_initrd(root, password):
-    """Add a per-boot newc entry before the normal compressed initramfs."""
-    hashed = subprocess.check_output(["openssl", "passwd", "-6", "-stdin"],
-                                     input=password.encode("utf-8") + b"\n").strip()
-    if not hashed.startswith(b"$6$") or b"\n" in hashed or b":" in hashed:
-        raise ValueError("Не удалось подготовить пароль KDE.")
+def ram_initrd(root, password, sudo=None):
+    """Supply only per-boot password hashes in a RAM-only initramfs."""
+    entries = []
+    for name, value in ((b"pocketos-session", password), (b"pocketos-admin", sudo)):
+        if not value:
+            continue
+        if not 8 <= len(value.encode()) <= 128 or any(c in value for c in "\n\r\0"):
+            raise ValueError("Пароль должен содержать от 8 до 128 байт без переноса строки.")
+        hashed = subprocess.check_output(["openssl", "passwd", "-6", "-stdin"],
+                                         input=value.encode() + b"\n").strip()
+        if not hashed.startswith(b"$6$") or b"\n" in hashed or b":" in hashed:
+            raise ValueError("Не удалось подготовить пароль сеанса.")
+        entries.append((name, hashed))
     stream = os.fdopen(os.memfd_create("PocketOS-boot", os.MFD_CLOEXEC), "w+b")
-    for number, (name, data) in enumerate(((b"pocketos-session", hashed), (b"TRAILER!!!", b"")), 1):
+    for number, (name, data) in enumerate(entries + [(b"TRAILER!!!", b"")], 1):
         fields = (number, 0o100600, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(name) + 1, 0)
         stream.write(b"070701" + b"".join(b"%08x" % value for value in fields) + name + b"\0")
         stream.write(bytes(-stream.tell() % 4))
@@ -88,19 +95,24 @@ def request_shutdown(directory):
             replies.readline()
 
 
-def run_vm(command, profile, secret, browser, show=print, directory=None, cancel=None):
+def run_vm(command, profile, secret, browser, show=print, directory=None, cancel=None, admin=None):
     env = session_env(profile, browser)
     if directory:
         env["POCKETOS_EMBED_DIR"] = directory
     if profile:
         source = key_file(secret)
-    elif secret:
+    elif secret or admin:
         root = Path(command[command.index("--root") + 1])
-        source = ram_initrd(root, secret)
+        source = ram_initrd(root, secret, admin)
         env["POCKETOS_TEMP_INITRD"] = "1"
     else:
         source = open(os.devnull, "rb")
-    with source as stream:
+    with contextlib.ExitStack() as stack:
+        stream = stack.enter_context(source)
+        if profile and admin:
+            root = Path(command[command.index("--root") + 1])
+            boot = stack.enter_context(ram_initrd(root, None, admin))
+            env["POCKETOS_ADMIN_INITRD"] = f"/proc/{os.getpid()}/fd/{boot.fileno()}"
         process = subprocess.Popen(command, stdin=stream, stdout=subprocess.PIPE,
                                    env=env, text=True, start_new_session=True)
         if cancel is not None:
@@ -169,7 +181,7 @@ class Wizard:
         self.box.add(label)
         return label
 
-    def start(self, command, profile, secret, browser):
+    def start(self, command, profile, secret, browser, admin=None):
         from gi.repository import GLib, GtkVnc
         from threading import Thread
 
@@ -235,7 +247,7 @@ class Wizard:
         def worker():
             try:
                 run_vm(command, profile, secret, browser,
-                       lambda text: GLib.idle_add(display, text), directory, cancel)
+                       lambda text: GLib.idle_add(display, text), directory, cancel, admin)
             except Exception as exc:
                 error.append(exc)
             finally:
@@ -340,48 +352,69 @@ class Wizard:
         self.box.add(button)
         return button
 
-    def temporary_password(self):
+    def password_entry(self, hint):
+        field = self.gtk.Entry(visibility=False, placeholder_text=hint)
+        icon = self.gtk.EntryIconPosition.SECONDARY
+        def toggle(*_):
+            field.set_visibility(not field.get_visibility())
+            field.set_icon_from_icon_name(icon, "view-conceal-symbolic" if field.get_visibility() else "view-reveal-symbolic")
+            field.set_icon_tooltip_text(icon, "Скрыть пароль" if field.get_visibility() else "Показать пароль")
+        field.set_icon_from_icon_name(icon, "view-reveal-symbolic")
+        field.set_icon_tooltip_text(icon, "Показать пароль")
+        field.connect("icon-release", toggle)
+        return field
+
+    def temporary_password(self, personal=False):
         gtk = self.gtk
-        self.label("Пароль блокировки экрана KDE · по желанию")
-        self.label("Действует только до выключения. Личный профиль остаётся закрытым. Чтобы продолжить без пароля, нажмите «Пропустить».")
-        first = gtk.Entry(visibility=False, placeholder_text="Пароль на этот сеанс")
-        second = gtk.Entry(visibility=False, placeholder_text="Повторите пароль")
-        self.box.add(first)
-        self.box.add(second)
+        fields = []
+        if not personal:
+            self.label("Блокировка экрана KDE · по желанию")
+            fields.append(("KDE", self.password_entry("Пароль экрана"), self.password_entry("Повторите пароль экрана")))
+        fields.append(("sudo", self.password_entry("Пароль sudo"), self.password_entry("Повторите пароль sudo")))
+        for name, first, second in fields:
+            if name == "sudo":
+                self.label("Администратор Debian · по желанию")
+                self.label("Пароль sudo действует только до выключения. Он также задаёт пароль root внутри гостевой системы. Оставьте поля пустыми для запуска без sudo.")
+            self.box.add(first)
+            self.box.add(second)
         status = self.label("")
         skip = self.action("Пропустить", gtk.ResponseType.NO)
         submit = self.action("Далее", gtk.ResponseType.OK)
-        second.connect("activate", lambda _: submit.clicked())
+        fields[-1][2].connect("activate", lambda _: submit.clicked())
         self.window.show_all()
-        first.grab_focus()
+        fields[0][1].grab_focus()
         try:
             while True:
                 answer = self.window.run()
                 if answer == gtk.ResponseType.NO:
-                    return None
+                    return None, None
                 if answer != gtk.ResponseType.OK:
                     raise SystemExit(0)
-                value = first.get_text()
-                if not 8 <= len(value.encode()) <= 128 or "\n" in value or "\r" in value:
-                    status.set_text("Введите от 8 до 128 байт без переноса строки.")
-                elif value != second.get_text():
-                    status.set_text("Пароли не совпадают.")
+                values = {}
+                for name, first, second in fields:
+                    value = first.get_text()
+                    if value != second.get_text():
+                        status.set_text(f"{name}: пароли не совпадают.")
+                        break
+                    if value and (not 8 <= len(value.encode()) <= 128 or any(c in value for c in "\r\n")):
+                        status.set_text(f"{name}: введите от 8 до 128 байт без переноса строки.")
+                        break
+                    values[name] = value or None
                 else:
-                    return value
+                    return values.get("KDE"), values["sudo"]
         finally:
-            first.set_text("")
-            second.set_text("")
+            for _, first, second in fields:
+                first.set_text("")
+                second.set_text("")
             for widget in self.box.get_children():
                 widget.destroy()
-            skip.destroy()
-            submit.destroy()
 
     def login(self, profile):
         gtk = self.gtk
         self.label("Создание личного диска · 3 ГиБ" if profile.new else "Вход в личный профиль")
-        password = gtk.Entry(visibility=False, activates_default=False, placeholder_text="Пароль")
+        password = self.password_entry("Пароль")
         self.box.add(password)
-        confirm = gtk.Entry(visibility=False, activates_default=False, placeholder_text="Повторите пароль")
+        confirm = self.password_entry("Повторите пароль")
         erase = gtk.CheckButton(label="Удалить личный диск после 10 ошибок входа подряд")
         if profile.new:
             self.label("Минимум 12 символов. Восстановление пароля недоступно.")
@@ -494,7 +527,7 @@ def main():
                          "Личный сохраняет домашнюю папку KDE на флешке.",
                          {"temporary": "Временный сеанс", "personal": "Личный сеанс"})
         with contextlib.ExitStack() as stack:
-            profile = secret = browser = None
+            profile = secret = browser = admin = None
             if mode == "personal":
                 lock = stack.enter_context(open(root / "profile.lock", "a+b", opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW, 0o600)))
                 try:
@@ -503,14 +536,15 @@ def main():
                     raise RuntimeError("Профиль уже открыт.") from None
                 profile = Profile(root)
                 secret = ui.login(profile)
+                _, admin = ui.temporary_password(personal=True)
                 if profile.needs_setup:
                     browser = ui.choose("Браузер при первом запуске\nFirefox ESR доступен без сети. Остальные загрузятся из Flathub. Для Tor используется Tor Browser Launcher.", BROWSERS, True)
             if mode == "temporary":
-                secret = ui.temporary_password()
+                secret, admin = ui.temporary_password()
                 browser = ui.choose("Браузер на этот сеанс\nFirefox ESR уже установлен. Остальные загрузятся из сети и исчезнут после выключения.", BROWSERS, True)
                 if browser != "firefox":
                     command += ["--memory", "8192"]
-            ui.start(command, profile, secret, browser)
+            ui.start(command, profile, secret, browser, admin)
         return 0
     finally:
         ui.window.destroy()

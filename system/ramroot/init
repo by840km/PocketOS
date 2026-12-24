@@ -109,6 +109,14 @@ if [ -s /pocketos-session ] && [ -z "$home_disk" ]; then
     printf 'pocket:%s\n' "$(cat /pocketos-session)" | chroot /newroot /usr/sbin/chpasswd -e || fail session-password
     rm -f /pocketos-session
 fi
+# Only the disposable guest overlay gets this per-session administrator password.
+if [ -s /pocketos-admin ]; then
+    printf 'root:%s\n' "$(cat /pocketos-admin)" | chroot /newroot /usr/sbin/chpasswd -e || fail admin-password
+    rm -f /pocketos-admin
+    mkdir -p /newroot/etc/sudoers.d
+    printf 'Defaults:pocket rootpw, timestamp_timeout=0\npocket ALL=(root) PASSWD: ALL\n' > /newroot/etc/sudoers.d/90-pocketos
+    chmod 0440 /newroot/etc/sudoers.d/90-pocketos
+fi
 # A software-emulated CPU is very slow at compositing full-HD Plasma frames.
 case " $(cat /proc/cmdline) " in
     *" pocketos.slow=1 "*)

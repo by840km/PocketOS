@@ -381,6 +381,18 @@ fn launch(opts: &Options) -> Result<(supervisor::Outcome, String, bool), String>
     let channel = boot::BootChannel::new()?;
     let mut args = qemu_args(opts)?;
     #[cfg(target_os = "linux")]
+    if let Ok(path) = env::var("POCKETOS_ADMIN_INITRD") {
+        let (pid, fd) = path.strip_prefix("/proc/").and_then(|v| v.split_once("/fd/"))
+            .ok_or("Invalid guest RAM image")?;
+        if pid.parse::<u32>().is_err() || fd.parse::<u32>().is_err()
+            || env::var_os("POCKETOS_PROFILE_PIPE").is_none()
+            || env::var_os("POCKETOS_TEMP_INITRD").is_some() {
+            return Err("Invalid personal session RAM image".into());
+        }
+        let index = args.iter().position(|v| v == "-initrd").ok_or("Missing initrd")?;
+        args[index+1] = path;
+    }
+    #[cfg(target_os = "linux")]
     if env::var("POCKETOS_TEMP_INITRD").as_deref() == Ok("1") {
         if env::var_os("POCKETOS_PROFILE_PIPE").is_some() {
             return Err("Personal and temporary sessions are mutually exclusive".into());
