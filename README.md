@@ -2,23 +2,31 @@
 
 Ветка `linux` запускает переносной Debian 13 с KDE Plasma внутри QEMU на Fedora, Debian и Ubuntu. Выбор режима, браузер, загрузка и KDE открываются в одном окне PocketOS. F11 переключает полноэкранный режим. Кнопка закрытия отправляет гостю запрос выключения. Для обмена кадрами используется локальный Unix-сокет в закрытом временном каталоге. Загрузчик использует KVM, если доступен /dev/kvm, и автоматически переходит на программный режим TCG. Образ Linux общий с Windows-версией.
 
+## Готовая сборка для флешки
+
+[Скачать ZIP для Linux x86_64](https://github.com/wada19/PocketOS/releases/download/v0.4.0-beta.2-linux.1/PocketOS-0.4.0-beta.2-linux-x86_64-usb.zip) · [SHA-256](https://github.com/wada19/PocketOS/releases/download/v0.4.0-beta.2-linux.1/SHA256SUMS.txt)
+
+Установите зависимости ниже, распакуйте папку PocketOS на флешку и откройте терминал в этой папке. Проверьте комплект командой `./PocketOS.sh --doctor`, затем запустите `./PocketOS.sh`. Если при распаковке потерялись права на запуск, выполните `chmod +x PocketOS.sh pocketos-core`. Для флешек с `noexec` смотрите раздел «Запуск». Для готовой сборки Git и Cargo не нужны.
+
 ## Зависимости
 
 На Fedora:
 
 ```bash
-sudo dnf install git cargo python3-gobject gtk3 gtk-vnc2 openssl qemu-system-x86 qemu-img qemu-ui-gtk
+sudo dnf install python3-gobject gtk3 gtk-vnc2 openssl qemu-system-x86 qemu-img qemu-ui-gtk
 ```
 
 На Debian 13 и Ubuntu с Rust 1.74 или новее:
 
 ```bash
-sudo apt install git cargo python3-gi openssl gir1.2-gtk-3.0 gir1.2-gtk-vnc-2.0 qemu-system-x86 qemu-system-gui qemu-utils
+sudo apt install python3-gi openssl gir1.2-gtk-3.0 gir1.2-gtk-vnc-2.0 qemu-system-x86 qemu-system-gui qemu-utils
 ```
 
 Для запуска нужен графический сеанс X11 или Wayland и достаточно свободной памяти для виртуальной машины (по умолчанию 4 ГиБ). Запускайте PocketOS от обычного пользователя.
 
-## Сборка и перенос на USB
+## Сборка из исходников и перенос на USB
+
+Только для самостоятельной сборки установите Cargo, Rust, Git и curl. Для упаковки готового каталога в ZIP используйте `python3 packaging/package-linux.py` из корня проекта с Python 3.11+.
 
 В корне ветки `linux` выполните команды ниже. Сборщик берёт из [USB-архива 0.4.0-beta.2](https://github.com/wada19/PocketOS/releases/download/v0.4.0-beta.2/PocketOS-0.4.0-beta.2-usb.zip) только ядро, initrd и диск Debian. Если ZIP уже скачан, пропустите curl.
 
