@@ -7,6 +7,9 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import socket
+import tempfile
+import threading
 import subprocess
 import sys
 
@@ -43,7 +46,7 @@ def kvm_status():
 
 def session_env(personal, browser=None):
     env = os.environ.copy()
-    for name in ("POCKETOS_TEMP_INITRD", "POCKETOS_PROFILE_PIPE", "POCKETOS_PROFILE_NEW", "POCKETOS_BROWSER"):
+    for name in ("POCKETOS_EMBED_DIR", "POCKETOS_TEMP_INITRD", "POCKETOS_PROFILE_PIPE", "POCKETOS_PROFILE_NEW", "POCKETOS_BROWSER"):
         env.pop(name, None)
     if personal:
         env["POCKETOS_PROFILE_PIPE"] = KEY_FILE
@@ -72,8 +75,23 @@ def ram_initrd(root, password):
     return stream
 
 
-def run_vm(command, profile, secret, browser, show=print):
+def request_shutdown(directory):
+    # QMP power button: let the guest flush its home volume before exiting.
+    with contextlib.suppress(OSError), socket.socket(socket.AF_UNIX) as control:
+        control.settimeout(0.5)
+        control.connect(directory + "/control")
+        with control.makefile("rb") as replies:
+            replies.readline()
+            control.sendall(b'{"execute":"qmp_capabilities"}\r\n')
+            replies.readline()
+            control.sendall(b'{"execute":"system_powerdown"}\r\n')
+            replies.readline()
+
+
+def run_vm(command, profile, secret, browser, show=print, directory=None, cancel=None):
     env = session_env(profile, browser)
+    if directory:
+        env["POCKETOS_EMBED_DIR"] = directory
     if profile:
         source = key_file(secret)
     elif secret:
@@ -85,6 +103,13 @@ def run_vm(command, profile, secret, browser, show=print):
     with source as stream:
         process = subprocess.Popen(command, stdin=stream, stdout=subprocess.PIPE,
                                    env=env, text=True, start_new_session=True)
+        if cancel is not None:
+            def cancel_start():
+                cancel.wait()
+                if process.poll() is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGTERM)
+            threading.Thread(target=cancel_start, daemon=True).start()
         try:
             for line in process.stdout:
                 if not line.startswith("UI:"):
@@ -93,9 +118,11 @@ def run_vm(command, profile, secret, browser, show=print):
                 if stage == "PROFILE" and profile:
                     profile.initialized()
                 show(STAGES.get(stage, stage))
-            if process.wait():
+            if process.wait() and not (cancel and cancel.is_set()):
                 raise RuntimeError("Ошибка запуска QEMU. Проверьте комплект, доступ к GTK и свободную память.")
         finally:
+            if cancel is not None:
+                cancel.set()
             if process.poll() is None:
                 with contextlib.suppress(ProcessLookupError):
                     os.killpg(process.pid, signal.SIGTERM)
@@ -107,8 +134,9 @@ class Wizard:
         try:
             import gi
             gi.require_version("Gtk", "3.0")
+            gi.require_version("GtkVnc", "2.0")
         except (ImportError, ValueError):
-            raise RuntimeError("Установите Python PyGObject и GTK 3 или используйте --temporary.") from None
+            raise RuntimeError("Установите GTK 3, PyGObject и gtk-vnc2 (Debian: gir1.2-gtk-vnc-2.0).") from None
         from gi.repository import Gtk
         if not Gtk.init_check()[0]:
             raise RuntimeError("Требуется графический сеанс Linux.")
@@ -126,42 +154,141 @@ class Wizard:
         return label
 
     def start(self, command, profile, secret, browser):
-        from gi.repository import GLib
+        from gi.repository import GLib, GtkVnc
         from threading import Thread
 
-        self.window.hide()
-        progress = self.gtk.Window(title="PocketOS")
-        progress.set_border_width(24)
-        progress.set_position(self.gtk.WindowPosition.CENTER)
-        progress.set_default_size(360, -1)
-        progress.connect("delete-event", lambda *_: True)
-        label = self.gtk.Label(label="Подготовка системы…")
-        progress.add(label)
-        progress.show_all()
+        # Keep the same native window throughout setup, boot and the Plasma session.
+        gtk = self.gtk
+        for child in self.box.get_children():
+            child.destroy()
+        self.window.set_modal(False)
+        self.window.set_border_width(0)
+        self.box.set_spacing(0)
+        self.window.resize(1120, 670)
+        pages = gtk.Stack()
+        self.box.pack_start(pages, True, True, 0)
+        status = gtk.Box(orientation=gtk.Orientation.VERTICAL, spacing=14,
+                         halign=gtk.Align.CENTER, valign=gtk.Align.CENTER)
+        spinner = gtk.Spinner()
+        spinner.set_size_request(32, 32)
+        spinner.start()
+        status.add(spinner)
+        label = gtk.Label(label="Подготовка системы…")
+        status.add(label)
+        pages.add_named(status, "boot")
+        screen = GtkVnc.Display.new()
+        screen.set_scaling(True)
+        screen.set_keep_aspect_ratio(True)
+        screen.set_pointer_grab(False)
+        screen.set_keyboard_grab(False)
+        screen.set_allow_resize(False)
+        screen.set_lossy_encoding(False)
+        pages.add_named(screen, "desktop")
+        pages.set_visible_child(status)
+        self.window.show_all()
         error = []
+        connected = ready = stopped = False
+        cancel = threading.Event()
+
+        def present(*_):
+            if connected and ready:
+                spinner.stop()
+                pages.set_visible_child(screen)
+                screen.grab_focus()
+                self.window.set_title("PocketOS · KDE Plasma")
+
+        def initialized(*_):
+            nonlocal connected
+            connected = True
+            present()
 
         def display(stage):
+            nonlocal ready
             if stage == STAGES["READY"]:
-                progress.hide()
+                ready = True
+                present()
             else:
                 label.set_text(stage)
             return False
 
         def worker():
             try:
-                run_vm(command, profile, secret, browser, lambda text: GLib.idle_add(display, text))
+                run_vm(command, profile, secret, browser,
+                       lambda text: GLib.idle_add(display, text), directory, cancel)
             except Exception as exc:
                 error.append(exc)
             finally:
-                GLib.idle_add(self.gtk.main_quit)
+                GLib.idle_add(gtk.main_quit)
 
-        thread = Thread(target=worker)
-        thread.start()
-        self.gtk.main()
-        thread.join()
-        progress.destroy()
+        def connect():
+            if stopped or connected:
+                return False
+            client = socket.socket(socket.AF_UNIX)
+            try:
+                client.connect(directory + "/screen")
+            except (FileNotFoundError, ConnectionRefusedError):
+                client.close()
+                return True
+            except OSError as exc:
+                client.close()
+                error.append(exc)
+                cancel.set()
+                return False
+            if not screen.open_fd(client.detach()):
+                error.append(RuntimeError("Не удалось подключить экран PocketOS."))
+                cancel.set()
+            return False
+
+        def disconnected(*_):
+            nonlocal connected
+            connected = False
+            if not stopped:
+                GLib.timeout_add(300, connect)
+
+        def close(*_):
+            if not ready:
+                cancel.set()
+                label.set_text("Останавливаем запуск…")
+            else:
+                self.window.set_title("PocketOS · Выключите систему через меню KDE")
+                request_shutdown(directory)
+            return True
+
+        def fullscreen(_, event):
+            from gi.repository import Gdk
+            if event.keyval != Gdk.KEY_F11:
+                return False
+            if self.window.get_window().get_state() & Gdk.WindowState.FULLSCREEN:
+                self.window.unfullscreen()
+            else:
+                self.window.fullscreen()
+            return True
+
+        with tempfile.TemporaryDirectory(prefix="pocketos-", dir="/tmp") as directory:
+            screen.connect("vnc-initialized", initialized)
+            screen.connect("vnc-disconnected", disconnected)
+            close_handle = self.window.connect("delete-event", close)
+            key_handle = self.window.connect("key-press-event", fullscreen)
+            thread = Thread(target=worker)
+            thread.start()
+            GLib.timeout_add(150, connect)
+            gtk.main()
+            stopped = True
+            self.window.disconnect(close_handle)
+            self.window.disconnect(key_handle)
+            thread.join()
+            screen.close()
         if error:
             raise error[0]
+        self.window.set_title("PocketOS")
+        spinner.stop()
+        pages.set_visible_child(status)
+        label.set_text("Сеанс завершён. Теперь можно безопасно извлечь флешку.")
+        finish = gtk.Button(label="Закрыть")
+        finish.connect("clicked", lambda *_: self.window.response(gtk.ResponseType.OK))
+        status.add(finish)
+        finish.show()
+        self.window.run()
 
     def choose(self, title, choices, icons=False):
         self.label(title)
@@ -309,9 +436,19 @@ def main():
         if not shutil.which(tool):
             raise RuntimeError("Не найден " + tool + ". Установите QEMU и qemu-utils / qemu-img.")
     backends = subprocess.check_output(["qemu-system-x86_64", "-display", "help"], text=True)
-    if "gtk" not in backends.split():
+    if args.temporary and "gtk" not in backends.split():
         raise RuntimeError("Установите модуль GTK для QEMU (qemu-ui-gtk или qemu-system-gui).")
     accelerator, advice = kvm_status()
+    if not args.temporary:
+        try:
+            import gi
+            gi.require_version("GtkVnc", "2.0")
+        except (ValueError, ImportError):
+            raise RuntimeError("Установите gtk-vnc2 (Debian: gir1.2-gtk-vnc-2.0).") from None
+        check = subprocess.run(["qemu-system-x86_64", "-vnc", "help"],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if "vnc options" not in check.stdout.lower() and "display=" not in check.stdout:
+            raise RuntimeError("В QEMU отсутствует поддержка встроенного экрана VNC.")
     if args.doctor:
         print("Ускорение:", accelerator, advice)
         return subprocess.call(command, env=session_env(None))
@@ -347,10 +484,6 @@ def main():
                 if browser != "firefox":
                     command += ["--memory", "8192"]
             ui.start(command, profile, secret, browser)
-        notice = ui.gtk.MessageDialog(buttons=ui.gtk.ButtonsType.OK,
-                                      text="Сеанс завершён. После закрытия окна безопасно извлеките флешку.")
-        notice.run()
-        notice.destroy()
         return 0
     finally:
         ui.window.destroy()

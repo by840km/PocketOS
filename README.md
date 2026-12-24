@@ -1,19 +1,19 @@
 # PocketOS для Linux x86_64
 
-Ветка `linux` запускает переносной Debian 13 с KDE Plasma внутри QEMU на Fedora, Debian и Ubuntu. Рабочий стол открывается в окне GTK. Загрузчик использует KVM, если доступен /dev/kvm, и автоматически переходит на программный режим TCG. Образ Linux общий с Windows-версией.
+Ветка `linux` запускает переносной Debian 13 с KDE Plasma внутри QEMU на Fedora, Debian и Ubuntu. Выбор режима, браузер, загрузка и KDE открываются в одном окне PocketOS. F11 переключает полноэкранный режим. Кнопка закрытия отправляет гостю запрос выключения. Для обмена кадрами используется локальный Unix-сокет в закрытом временном каталоге. Загрузчик использует KVM, если доступен /dev/kvm, и автоматически переходит на программный режим TCG. Образ Linux общий с Windows-версией.
 
 ## Зависимости
 
 На Fedora:
 
 ```bash
-sudo dnf install git cargo python3-gobject gtk3 openssl qemu-system-x86 qemu-img qemu-ui-gtk
+sudo dnf install git cargo python3-gobject gtk3 gtk-vnc2 openssl qemu-system-x86 qemu-img qemu-ui-gtk
 ```
 
 На Debian 13 и Ubuntu с Rust 1.74 или новее:
 
 ```bash
-sudo apt install git cargo python3-gi openssl gir1.2-gtk-3.0 qemu-system-x86 qemu-system-gui qemu-utils
+sudo apt install git cargo python3-gi openssl gir1.2-gtk-3.0 gir1.2-gtk-vnc-2.0 qemu-system-x86 qemu-system-gui qemu-utils
 ```
 
 Для запуска нужен графический сеанс X11 или Wayland и достаточно свободной памяти для виртуальной машины (по умолчанию 4 ГиБ). Запускайте PocketOS от обычного пользователя.

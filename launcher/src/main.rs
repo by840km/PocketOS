@@ -355,6 +355,26 @@ fn attach_profile(args: &mut Vec<String>, pipe: &str, fresh: bool) -> Result<(),
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn embed_display(args: &mut Vec<String>, directory: &Path) -> Result<(), String> {
+    let path = directory.to_str().ok_or("Invalid display directory")?;
+    if !directory.is_absolute() || path.contains(',') || path.len() > 90 {
+        return Err("Invalid local display path".into());
+    }
+    let display = args
+        .iter()
+        .position(|v| v == "-display")
+        .ok_or("Missing display option")?;
+    args[display + 1] = "none".into();
+    args.extend([
+        "-vnc".into(),
+        format!("unix:{path}/screen"),
+        "-qmp".into(),
+        format!("unix:{path}/control,server=on,wait=off"),
+    ]);
+    Ok(())
+}
+
 fn launch(opts: &Options) -> Result<(supervisor::Outcome, String, bool), String> {
     #[cfg(windows)]
     let volume = supervisor::windows::Volume::capture(&opts.root)?;
@@ -410,6 +430,10 @@ fn launch(opts: &Options) -> Result<(supervisor::Outcome, String, bool), String>
                 Ok(())
             });
         }
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(directory) = env::var_os("POCKETOS_EMBED_DIR") {
+        embed_display(&mut args, Path::new(&directory))?;
     }
     let mut child = command
         .args(args)
@@ -594,6 +618,23 @@ mod tests {
             .iter()
             .any(|a| a.contains("profile.luks") || a.contains("pocketos.profile=")));
         assert!(select_browser(&mut args, "bad pocketos.profile=1").is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn embedded_linux_desktop_uses_only_private_unix_sockets() {
+        let options = parse(Vec::<String>::new(), PathBuf::from(".")).unwrap();
+        let mut args = qemu_args(&options).unwrap();
+        embed_display(&mut args, Path::new("/tmp/pocketos-test")).unwrap();
+        assert!(args
+            .windows(2)
+            .any(|p| p[0] == "-display" && p[1] == "none"));
+        assert!(args.iter().any(|a| a == "unix:/tmp/pocketos-test/screen"));
+        assert!(args
+            .iter()
+            .any(|a| a == "unix:/tmp/pocketos-test/control,server=on,wait=off"));
+        assert!(!args.iter().any(|a| a.starts_with("gtk,")));
+        assert!(embed_display(&mut args, Path::new("not-local")).is_err());
     }
 
     #[cfg(target_os = "linux")]
