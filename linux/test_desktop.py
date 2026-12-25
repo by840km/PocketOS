@@ -15,6 +15,15 @@ class DesktopTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
 
 
+    def test_return_to_same_desktop_after_window_exit(self):
+        root = Path(os.environ["POCKETOS_TEST_ROOT"]).resolve()
+        for phase, expected in (("interrupt", 53), ("resume", 0)):
+            result = subprocess.run([sys.executable, "-B", __file__, "--guest", str(root)],
+                                    cwd=root, env=dict(os.environ, POCKETOS_UI_TEST=phase),
+                                    timeout=220)
+            self.assertEqual(result.returncode, expected)
+
+
 def boot(root):
     import gi
     gi.require_version("Gtk", "3.0")
@@ -26,6 +35,7 @@ def boot(root):
     original = pocketos.Wizard.choose
     password = pocketos.Wizard.temporary_password
     observed = []
+    phase = os.environ.get("POCKETOS_UI_TEST", "")
     windows = []
     closed = False
     failures = []
@@ -53,14 +63,14 @@ def boot(root):
     def verify():
         nonlocal closed
         visible = [w for w in Gtk.Window.list_toplevels() if w.get_visible()]
-        if len(visible) != 1 or not windows:
+        if len(visible) != 1 or (not windows and phase != "resume"):
             return True
         window = visible[0]
         if isinstance(window, Gtk.MessageDialog):
             failures.append(window.get_property("text"))
             window.response(Gtk.ResponseType.CLOSE)
             return False
-        if window.get_window() != windows[0]:
+        if windows and window.get_window() != windows[0]:
             failures.append("Launcher window changed")
         if "KDE Plasma" in window.get_title() and not closed:
             view = next(w for w in visit(window) if isinstance(w, GtkVnc.Display))
@@ -69,6 +79,8 @@ def boot(root):
                 return True
             print("Plasma", hash(window.get_window()), pix.get_width(), pix.get_height(), flush=True)
             observed.append("desktop")
+            if phase == "interrupt":
+                os._exit(53)  # Only the test window; the core must continue.
             closed = True
             window.close()
         if closed and any(isinstance(w, Gtk.Button) and w.get_label() == "Закрыть" for w in visit(window)):
@@ -81,6 +93,10 @@ def boot(root):
     GLib.timeout_add(700, verify)
     sys.argv = ["PocketOS.sh"]
     assert pocketos.main() == 0
+    if phase == "resume":
+        assert observed == ["desktop"], observed
+        assert not failures, failures
+        return
     assert observed == ["temporary", "firefox", "desktop"], observed
     assert len(set(windows)) == 1 and not failures, failures
 

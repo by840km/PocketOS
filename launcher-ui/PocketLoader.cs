@@ -15,6 +15,8 @@ using System.Windows.Threading;
 
 public class PocketLoader : Application {
  Profile profile;
+ GuestSession guest;
+ bool embedded;
  Window window; TextBlock status, terminal, clock, hint; Button retry; FrameworkElement progress; Border[] steps; Expander details;
  string diagnostic; Process core; IntPtr job; bool ready, removed, closing; string errors=""; string[] arguments;
  readonly List<string> lines=new List<string>(); readonly Stopwatch elapsed=new Stopwatch(); DispatcherTimer timer;
@@ -63,7 +65,7 @@ public class PocketLoader : Application {
   steps=new Border[4];for(int i=0;i<4;i++)steps[i]=(Border)window.FindName("Step"+i);details=(Expander)window.FindName("Details");
   ((Button)window.FindName("Cancel")).Click+=(s,a)=>window.Close();
   retry.Click+=(s,a)=>StartCore(true);
-  window.Closing+=(s,a)=>{closing=true;StopCore();if(profile!=null)profile.Dispose();};
+  window.Closing+=(s,a)=>{closing=true;StopCore();if(profile!=null)profile.Dispose();if(guest!=null)guest.Dispose();};
   timer=new DispatcherTimer();timer.Interval=TimeSpan.FromMilliseconds(250);timer.Tick+=(s,a)=>clock.Text=elapsed.Elapsed.ToString(@"mm\:ss");timer.Start();
   window.Loaded+=(s,a)=>{
    if(arguments.Length>0 && arguments[0]=="--preview") {
@@ -82,6 +84,8 @@ public class PocketLoader : Application {
       diagnostic=null; // No screenshots or session logs on the portable drive.
       sessionInfo.Text="Временный сеанс · При выключении файлы и настройки исчезнут.";
      }
+     guest=new GuestSession(window);
+     if(!guest.Configure(save.Value) || (!save.Value && !guest.PickBrowser())){window.Close();return;}
      elapsed.Restart();
      StartCore(false);
     } catch(Exception error) {
@@ -93,26 +97,20 @@ public class PocketLoader : Application {
   window.Show();
  }
  bool? ChooseSession() {
-  var chooser=new Window {
-   Title="PocketOS",Owner=window,WindowStartupLocation=WindowStartupLocation.CenterOwner,
-   ResizeMode=ResizeMode.NoResize,Width=Math.Min(540,SystemParameters.WorkArea.Width),
-   SizeToContent=SizeToContent.Height,Background=window.Background,Foreground=window.Foreground,
-   FontFamily=window.FontFamily,Topmost=true
-  };
+  var chooser=new SetupPage(window);
   var panel=new StackPanel { Margin=new Thickness(26) };
-  chooser.Content=panel;
+  panel.Width=510;
   panel.Children.Add(new TextBlock { Text="Как запустить PocketOS?",FontSize=24,Margin=new Thickness(0,0,0,12) });
   bool? choice=null;
   var temporary=SessionButton("Временный сеанс","Чистый рабочий стол без пароля. Файлы и настройки останутся в оперативной памяти до завершения сеанса.");
   var personal=SessionButton("Личный сеанс","Войти по паролю или создать профиль. Документы и настройки KDE сохраняются на флешке.");
-  temporary.Click+=(s,e)=>{choice=false;chooser.Close();};
-  personal.Click+=(s,e)=>{choice=true;chooser.Close();};
+  temporary.Click+=(s,e)=>{choice=false;chooser.Finish(true);};
+  personal.Click+=(s,e)=>{choice=true;chooser.Finish(true);};
   panel.Children.Add(temporary);
   panel.Children.Add(personal);
   panel.Children.Add(new TextBlock { Text="Перед извлечением флешки выключите KDE и дождитесь завершения PocketOS.",
    TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,16,0,0),Foreground=Brushes.LightSteelBlue });
-  chooser.ContentRendered+=(s,e)=>temporary.Focus();
-  chooser.ShowDialog();
+  if(!chooser.Run(panel,temporary))return null;
   return choice;
  }
  Button SessionButton(string title,string description) {
@@ -134,14 +132,16 @@ public class PocketLoader : Application {
   switch(stage){case "START":SetStep(0);break;case "KERNEL":SetStep(1);break;case "ROOT":SetStep(2);break;case "DESKTOP_START":SetStep(3);break;case "READY":SetStep(4);break;}
   switch(stage) {
    case "START":status.Text="Запускаем систему";Append("✓ Комплект системы проверен");Append("› Запускаем виртуальное окружение…");break;
-   case "KERNEL":status.Text="Ядро запущено";Append("✓ Ядро Linux запущено");break;
+   case "KERNEL":if(guest!=null)guest.ReleaseBoot();status.Text="Ядро запущено";Append("✓ Ядро Linux запущено");break;
    case "ROOT":status.Text="Подключаем рабочее пространство";Append("✓ Системный диск подключён");break;
    case "DESKTOP_START":status.Text="Подготавливаем рабочий стол";Append("› Запускаем KDE Plasma…");break;
    case "RETRY":status.Text="Пробуем совместимый графический режим";Append("› Перезапуск графики в режиме совместимости");break;
    case "PROFILE":
     try {if(profile!=null)profile.Ready();} catch(Exception error){StopCore();Fail(error.Message);break;}
     break;
+   case "EMBEDDED":embedded=true;break;
    case "READY":
+    if(embedded){ready=true;timer.Stop();window.Title="PocketOS · KDE Plasma";break;}
     ready=true;status.Text="Всё готово";Append("✓ Рабочий стол готов");timer.Stop();if(diagnostic!=null)SavePreview(diagnostic+".png");if(!SystemParameters.ClientAreaAnimation){window.Hide();break;}var fade=new DoubleAnimation(1,0,TimeSpan.FromMilliseconds(180));fade.Completed+=(s,a)=>{if(!closing)window.Hide();};window.BeginAnimation(UIElement.OpacityProperty,fade);break;
    default:if(stage.StartsWith("ERROR")){Append("! "+stage.Substring(5).TrimStart(':'));}break;
   }
@@ -158,6 +158,9 @@ public class PocketLoader : Application {
     start.EnvironmentVariables.Remove("POCKETOS_PROFILE_NEW");
     start.EnvironmentVariables.Remove("POCKETOS_BROWSER");
    }
+   embedded=false;
+   start.EnvironmentVariables["POCKETOS_WIN_HOST"]=new System.Windows.Interop.WindowInteropHelper(window).Handle.ToInt64().ToString(System.Globalization.CultureInfo.InvariantCulture);
+   if(guest!=null)guest.Prepare(start);
    var local=new Process();local.StartInfo=start;local.EnableRaisingEvents=true;core=local;
    local.OutputDataReceived+=(s,e)=>{if(e.Data!=null)Post(()=>{if(core==local)Stage(e.Data);});};
    local.ErrorDataReceived+=(s,e)=>{if(e.Data!=null)Post(()=>{if(core==local){errors+=e.Data+"\n";if(errors.Length>6000)errors=errors.Substring(errors.Length-6000);}});};

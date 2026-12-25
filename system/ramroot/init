@@ -119,7 +119,7 @@ if [ -s /pocketos-admin ]; then
 fi
 # A software-emulated CPU is very slow at compositing full-HD Plasma frames.
 case " $(cat /proc/cmdline) " in
-    *" pocketos.slow=1 "*)
+    *" pocketos.slow=1 "*|*" pocketos.software=1 "*)
         mkdir -p /newroot/etc/xdg /newroot/etc/profile.d
         printf '\n[Compositing]\nEnabled=false\n' >> /newroot/etc/xdg/kwinrc
         printf '\n[KDE]\nAnimationDurationFactor=0\n' >> /newroot/etc/xdg/kdeglobals

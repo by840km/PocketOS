@@ -19,7 +19,7 @@ HERE = Path(__file__).resolve().parent
 ICONS = HERE / "icons" if (HERE / "icons").is_dir() else HERE.parent / "launcher-ui/icons"
 BROWSERS = {"firefox": "Firefox ESR", "tor": "Tor Browser", "chrome": "Chrome",
             "librewolf": "LibreWolf", "waterfox": "Waterfox", "brave": "Brave", "zen": "Zen"}
-STAGES = {"START": "Запускаем QEMU…", "KERNEL": "Запускаем ядро Linux…",
+STAGES = {"SOFTWARE": "Графика · программный режим", "VIRGL": "Графика · VirGL", "START": "Запускаем QEMU…", "KERNEL": "Запускаем ядро Linux…",
           "ROOT": "Подключаем систему…", "PROFILE": "Личный диск подключён",
           "DESKTOP_START": "Подготавливаем KDE Plasma…", "READY": "Рабочий стол готов",
           "RETRY": "Повторяем запуск с программной графикой…"}
@@ -44,9 +44,80 @@ def kvm_status():
     return "TCG", f"Включите {option} в UEFI/BIOS и перезагрузите компьютер."
 
 
+def live_session(root):
+    """Offer to reattach only to a screen owned by this user and this USB root."""
+    for folder in Path("/tmp").glob("pocketos-*"):
+        try:
+            if folder.is_symlink() or not folder.is_dir():
+                continue
+            stat = folder.stat()
+            if stat.st_uid != os.getuid() or stat.st_mode & 0o077:
+                continue
+            if (folder / "runtime").read_text() != str(root):
+                continue
+            gui = int((folder / "gui").read_text())
+            if Path(f"/proc/{gui}").exists():
+                continue
+            pid = int((folder / "core").read_text())
+            if pid <= 1 or not Path(f"/proc/{pid}").exists():
+                continue
+            if (folder / "screen").is_socket() and (folder / "control").is_socket():
+                return str(folder), pid
+        except (ValueError, OSError):
+            continue
+    return None
+
+
+def watch_core(pid, stop):
+    """A disconnected window can be restored while the same core still owns QEMU."""
+    import select
+    descriptor = os.pidfd_open(pid)
+    try:
+        while not stop.is_set() and not select.select([descriptor], [], [], 0.4)[0]:
+            pass
+    finally:
+        os.close(descriptor)
+
+
+def render_node():
+    """Only enable GPU rendering with a usable DRM device and both QEMU modules."""
+    if os.environ.get("POCKETOS_GRAPHICS", "software") != "virgl":
+        return None
+    nodes = sorted(p for p in Path("/dev/dri").glob("renderD*") if os.access(p, os.R_OK | os.W_OK))
+    preferred = os.environ.get("POCKETOS_GPU")
+    if preferred:
+        nodes = [p for p in nodes if str(p) == preferred]
+    if not nodes:
+        return None
+    for flags, needle in ((["-display", "help"], "egl-headless"), (["-device", "virtio-vga-gl,help"], "virtio-vga-gl options")):
+        result = subprocess.run(["qemu-system-x86_64", *flags], text=True, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, timeout=5)
+        if needle not in result.stdout.lower():
+            return None
+    return str(nodes[0])
+
+
+def priority_command(command):
+    """Raise relative CPU share in the user's current slice, without requiring root."""
+    if os.environ.get("POCKETOS_PRIORITY") == "normal" or not shutil.which("systemd-run"):
+        return command
+    try:
+        controllers = Path("/sys/fs/cgroup/cgroup.controllers").read_text().split()
+        if "cpu" not in controllers:
+            return command
+        prefix = ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+                  "--property=CPUWeight=400", "--"]
+        check = subprocess.run(prefix + ["/usr/bin/true"], capture_output=True, timeout=4)
+        if check.returncode == 0:
+            return prefix + command
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return command
+
+
 def session_env(personal, browser=None):
     env = os.environ.copy()
-    for name in ("POCKETOS_ADMIN_INITRD", "POCKETOS_EMBED_DIR", "POCKETOS_TEMP_INITRD", "POCKETOS_PROFILE_PIPE", "POCKETOS_PROFILE_NEW", "POCKETOS_BROWSER"):
+    for name in ("POCKETOS_RENDER_NODE", "POCKETOS_ADMIN_INITRD", "POCKETOS_EMBED_DIR", "POCKETOS_TEMP_INITRD", "POCKETOS_PROFILE_PIPE", "POCKETOS_PROFILE_NEW", "POCKETOS_BROWSER"):
         env.pop(name, None)
     if personal:
         env["POCKETOS_PROFILE_PIPE"] = KEY_FILE
@@ -99,6 +170,10 @@ def run_vm(command, profile, secret, browser, show=print, directory=None, cancel
     env = session_env(profile, browser)
     if directory:
         env["POCKETOS_EMBED_DIR"] = directory
+        if "kvm" in command:
+            node = render_node()
+            if node:
+                env["POCKETOS_RENDER_NODE"] = node
     if profile:
         source = key_file(secret)
     elif secret or admin:
@@ -113,8 +188,10 @@ def run_vm(command, profile, secret, browser, show=print, directory=None, cancel
             root = Path(command[command.index("--root") + 1])
             boot = stack.enter_context(ram_initrd(root, None, admin))
             env["POCKETOS_ADMIN_INITRD"] = f"/proc/{os.getpid()}/fd/{boot.fileno()}"
-        process = subprocess.Popen(command, stdin=stream, stdout=subprocess.PIPE,
+        process = subprocess.Popen(priority_command(command), stdin=stream, stdout=subprocess.PIPE,
                                    env=env, text=True, start_new_session=True)
+        if directory:
+            (Path(directory) / "core").write_text(str(process.pid))
         if cancel is not None:
             def cancel_start():
                 cancel.wait()
@@ -181,7 +258,7 @@ class Wizard:
         self.box.add(label)
         return label
 
-    def start(self, command, profile, secret, browser, admin=None):
+    def start(self, command, profile, secret, browser, admin=None, resume=None):
         from gi.repository import GLib, GtkVnc
         from threading import Thread
 
@@ -246,6 +323,9 @@ class Wizard:
 
         def worker():
             try:
+                if resume:
+                    watch_core(resume[1], cancel)
+                    return
                 run_vm(command, profile, secret, browser,
                        lambda text: GLib.idle_add(display, text), directory, cancel, admin)
             except Exception as exc:
@@ -279,7 +359,7 @@ class Wizard:
                 GLib.timeout_add(300, connect)
 
         def close(*_):
-            if not ready:
+            if not ready and not resume:
                 cancel.set()
                 label.set_text("Останавливаем запуск…")
             else:
@@ -297,7 +377,15 @@ class Wizard:
                 self.window.fullscreen()
             return True
 
-        with tempfile.TemporaryDirectory(prefix="pocketos-", dir="/tmp") as directory:
+        context = contextlib.nullcontext(resume[0]) if resume else tempfile.TemporaryDirectory(prefix="pocketos-", dir="/tmp")
+        with context as directory:
+            folder = Path(directory)
+            if not resume:
+                (folder / "runtime").write_text(str(Path(command[command.index("--root") + 1]).resolve()))
+            else:
+                ready = True
+                label.set_text("Возвращаем рабочий стол…")
+            (folder / "gui").write_text(str(os.getpid()))
             screen.connect("vnc-initialized", initialized)
             screen.connect("vnc-disconnected", disconnected)
             close_handle = self.window.connect("delete-event", close)
@@ -311,6 +399,15 @@ class Wizard:
             self.window.disconnect(key_handle)
             thread.join()
             screen.close()
+            if resume:
+                with contextlib.suppress(OSError):
+                    (folder / "gui").unlink()
+                if not Path(f"/proc/{resume[1]}").exists():
+                    for name in ("runtime", "core", "screen", "control"):
+                        with contextlib.suppress(OSError):
+                            (folder / name).unlink()
+                    with contextlib.suppress(OSError):
+                        folder.rmdir()
         if error:
             raise error[0]
         self.window.set_title("PocketOS")
@@ -511,11 +608,21 @@ def main():
             raise RuntimeError("В QEMU отсутствует поддержка встроенного экрана VNC.")
     if args.doctor:
         print("Ускорение:", accelerator, advice)
+        print("Графика:", (render_node() if accelerator == "KVM" else None) or "Программная")
+        print("Планировщик:", "CPUWeight=400" if len(priority_command(command)) > len(command) else "обычный")
         return subprocess.call(command, env=session_env(None))
     command += ["--accel", accelerator.lower()]
     if accelerator == "TCG":
         command += ["--cpus", "2"]
         print("Программная эмуляция TCG: возможны задержки. " + advice, file=sys.stderr)
+    resume = live_session(root)
+    if resume:
+        ui = Wizard()
+        try:
+            ui.start(command, None, None, None, resume=resume)
+            return 0
+        finally:
+            ui.window.destroy()
     if args.temporary:
         run_vm(command, None, None, "firefox")
         return 0

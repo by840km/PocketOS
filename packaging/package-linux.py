@@ -18,7 +18,7 @@ def package(runtime, output):
         if not path.is_file() or path.is_symlink() or path.stat().st_size == 0:
             raise ValueError("Missing or invalid runtime file: " + name)
     output.mkdir(parents=True, exist_ok=True)
-    target = output / "PocketOS-0.4.0-beta.2-linux-x86_64-usb.zip"
+    target = output / "PocketOS-0.4.0-beta.3-linux-x86_64-usb.zip"
     with zipfile.ZipFile(target, "x", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
         for name in files:
             archive.write(runtime / name, "PocketOS/" + name)

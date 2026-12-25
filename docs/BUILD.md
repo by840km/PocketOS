@@ -44,3 +44,11 @@ cargo clippy --workspace --all-targets -- -D warnings
 Перед финальной конвертацией: завершить GUI-сеанс, удалить сборочные ключи/данные, отключить SSH, очистить apt и выполнить fstrim в build VM с discard=unmap. Выключить VM. Через qemu-img convert создать самостоятельный QCOW2 без backing file. Для readonly USB можно использовать сжатие zstd; окончательный выбор проверять загрузкой с реального USB.
 
 Собрать минимальный initrd по system/ramroot/README.md, проверить debug-сборкой реальный Plasma/renderer, затем отдельной загрузкой release без ключа. Применение темы не запускает внешние curl/install-скрипты: в образ копируются закреплённая палитра и собственные конфиги. Режим build=rw не доступен в release initrd без debug-ключа.
+
+## Сборка для обоих хостов · beta.3
+
+1. Установите systemsettings при сборке гостя, включите /usr/local/bin/pocketos-browser и соберите один Debian QCOW2. Личный диск и ключи в образ не входят. Для переноса beta.2 на новую версию в сборочной копии требуется установить Debian systemsettings (4:6.3.4-2) с помощью dpkg и повторно выгрузить автономный qcow2 без backing file.
+2. Соберите initrd через system/ramroot/build.py. В комплекте beta.2 с поддержкой личного диска можно заменить только /init в сборочной копии: python3 packaging/update-linux-initrd.py /путь/к/сборке/system/initrd.img. Используйте тот же initrd для Windows и Linux.
+3. Для Win64 вызовите packaging/build-portable.ps1. Требуются .NET Framework 4.8, Cargo, доступ к NuGet для проверенного CryptSharp и комплект QEMU x64. Вместе с загрузчиком распространяйте DLL и сопутствующую лицензию. Создайте ZIP через python packaging/package-beta.py --runtime dist/PocketOS --out dist/windows-release.
+4. Для Linux выполните ./packaging/build-linux.sh /путь/к/system и python3 packaging/package-linux.py. Оба архива должны содержать идентичные system/vmlinuz, system/initrd.img и system/pocketos.qcow2, не включайте файлы профиля.
+5. Системный приоритет меняется только для новой дочерней машины или её временного scope. Явное отключение через POCKETOS_PRIORITY=normal.

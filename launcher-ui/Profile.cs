@@ -54,6 +54,8 @@ sealed class Profile : IDisposable {
  readonly TextBlock message = new TextBlock { TextWrapping=TextWrapping.Wrap, MinHeight=48 };
  readonly Button submit = new Button { IsDefault=true, Padding=new Thickness(16,7,16,7) };
  readonly Window dialog;
+ readonly SetupPage page;
+ readonly StackPanel form;
  NamedPipeServerStream pipe;
  byte[] secret;
  byte[] record;
@@ -111,19 +113,18 @@ sealed class Profile : IDisposable {
     }
     using(var file=File.OpenRead(Disk))LoginPolicy.CheckDisk(file,record);
    }
-   dialog=new Window { Owner=owner,Title="PocketOS",Width=470,SizeToContent=SizeToContent.Height,
-    WindowStartupLocation=WindowStartupLocation.CenterOwner,ResizeMode=ResizeMode.NoResize,
-    Background=owner.Background,Foreground=owner.Foreground,FontFamily=owner.FontFamily,Topmost=true };
-   var panel=new StackPanel { Margin=new Thickness(26) };
-   dialog.Content=panel;
+   dialog=owner;
+   page=new SetupPage(owner);
+   var panel=form=new StackPanel { Width=480,Margin=new Thickness(26) };
+
    panel.Children.Add(new TextBlock { Text=setup?"Первая настройка · Защита данных":"Вход в PocketOS",FontSize=22 });
    panel.Children.Add(new TextBlock { Text=setup?"Пароль профиля (от 12 символов)":"Пароль профиля",Margin=new Thickness(0,20,0,6) });
    password.FontSize=18;
-   panel.Children.Add(password);
+   panel.Children.Add(SetupPage.Field(password));
    if(setup) {
     panel.Children.Add(new TextBlock { Text="Повторите пароль",Margin=new Thickness(0,12,0,6) });
     confirmation.FontSize=18;
-    panel.Children.Add(confirmation);
+    panel.Children.Add(SetupPage.Field(confirmation));
     erase.Content="Автостирание после 10 ошибок входа подряд";
     erase.Margin=new Thickness(0,16,0,10);
     panel.Children.Add(erase);
@@ -133,7 +134,6 @@ sealed class Profile : IDisposable {
    submit.Content=setup?"Создать профиль":"Войти";
    submit.Click+=(s,e)=>Submit();
    panel.Children.Add(submit);
-   dialog.ContentRendered+=(s,e)=>password.Focus();
    timer.Interval=TimeSpan.FromSeconds(1);
    timer.Tick+=(s,e)=>UpdateDelay();
    dialog.Closed+=(s,e)=>timer.Stop();
@@ -141,7 +141,7 @@ sealed class Profile : IDisposable {
  }
  public bool Login() {
   if(!setup)UpdateDelay();
-  return dialog.ShowDialog()==true;
+  try {return page.Run(form,password);} finally {timer.Stop();}
  }
  void UpdateDelay() {
   if(record[LoginPolicy.Failures]==10 && (record[LoginPolicy.Flags]&LoginPolicy.AutoErase)!=0) {
@@ -202,10 +202,10 @@ sealed class Profile : IDisposable {
    Array.Clear(record,LoginPolicy.Failures,9);
    Save();
    if((record[LoginPolicy.Flags]&LoginPolicy.Uninitialized)!=0)ChooseBrowser();
-   else dialog.DialogResult=true;
+   else page.Finish(true);
   } catch(Exception error) {
    MessageBox.Show(dialog,error.Message,"Не удалось открыть профиль",MessageBoxButton.OK,MessageBoxImage.Error);
-   dialog.Close();
+   page.Finish(false);
   }
  }
  void WrongPassword() {
@@ -214,7 +214,7 @@ sealed class Profile : IDisposable {
   if(eraseNow) {
    LoginPolicy.RemoveProfile(Disk,State,record);
    MessageBox.Show(dialog,"Личный диск PocketOS удалён.","PocketOS");
-   dialog.Close();
+   page.Finish(false);
    return;
   }
   message.Text="Неверный пароль.";
@@ -249,9 +249,19 @@ sealed class Profile : IDisposable {
  }
  string browser;
  void ChooseBrowser() {
+  ShowBrowsers(page,false,delegate(string id){browser=id;});
+ }
+ public static bool BrowserPage(SetupPage page,bool temporary,out string selection) {
+  string selected=null;
+  var panel=ShowBrowsers(page,temporary,delegate(string id){selected=id;});
+  bool ok=page.Run(panel,panel);
+  selection=selected;
+  return ok;
+ }
+ static StackPanel ShowBrowsers(SetupPage page,bool temporary,Action<string> select) {
   var panel=new StackPanel { Margin=new Thickness(24) };
   panel.Children.Add(new TextBlock { Text="Какой браузер открыть?",FontSize=23 });
-  panel.Children.Add(new TextBlock { Text="Firefox ESR уже установлен. Для остальных нужен интернет и место на личном диске.",
+  panel.Children.Add(new TextBlock { Text=temporary?"Firefox работает без сети. Остальные загрузятся в память на один сеанс.":"Firefox ESR уже установлен. Для остальных нужен интернет и место на личном диске.",
    TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,8,0,16) });
   var grid=new System.Windows.Controls.Primitives.UniformGrid { Columns=4 };
   panel.Children.Add(grid);
@@ -277,7 +287,7 @@ sealed class Profile : IDisposable {
     HorizontalContentAlignment=HorizontalAlignment.Center,VerticalContentAlignment=VerticalAlignment.Center,
     Padding=new Thickness(6,12,6,12) };
    button.Checked+=(sender,args)=>{
-    browser=id;
+    select(id);
     launch.Content="Запустить PocketOS · "+label;
     hint.Text=id=="firefox"?"Откроется после запуска KDE. Загрузка из сети не нужна.":
      id=="tor"?"Установим Tor Browser Launcher из Flathub. При открытии он скачает Tor Browser. Ссылки по умолчанию останутся в Firefox.":
@@ -286,12 +296,10 @@ sealed class Profile : IDisposable {
    grid.Children.Add(button);
    if(id=="firefox")button.IsChecked=true;
   }
-  launch.Click+=(sender,args)=>{dialog.DialogResult=true;};
-  dialog.Width=Math.Min(620,SystemParameters.WorkArea.Width);
-  dialog.Content=panel;
-  dialog.Left=SystemParameters.WorkArea.Left+(SystemParameters.WorkArea.Width-dialog.Width)/2;
-  dialog.Top=SystemParameters.WorkArea.Top+Math.Max(0,(SystemParameters.WorkArea.Height-440)/2);
+  launch.Click+=(sender,args)=>{page.Finish(true);};
+  if(!temporary)page.Display(panel);
   launch.Focus();
+  return panel;
  }
  public void Prepare(ProcessStartInfo info) {
   if(browser!=null)info.EnvironmentVariables["POCKETOS_BROWSER"]=browser;

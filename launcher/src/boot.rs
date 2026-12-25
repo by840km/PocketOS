@@ -106,6 +106,10 @@ pub fn window(pid: u32, show: bool) -> bool {
         fn GetWindowThreadProcessId(window: Hwnd, pid: *mut u32) -> u32;
         fn GetWindowTextW(window: Hwnd, text: *mut u16, count: i32) -> i32;
         fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+        fn GetClientRect(window: Hwnd, rect: *mut Rect) -> i32;
+        fn SetParent(window: Hwnd, parent: Hwnd) -> Hwnd;
+        fn GetParent(window: Hwnd) -> Hwnd;
+        fn SetFocus(window: Hwnd) -> Hwnd;
         fn GetWindowRect(window: Hwnd, rect: *mut Rect) -> i32;
         fn ShowWindowAsync(window: Hwnd, mode: i32) -> i32;
         fn IsWindowVisible(window: Hwnd) -> i32;
@@ -163,6 +167,30 @@ pub fn window(pid: u32, show: bool) -> bool {
         if show {
             // Match SDL's per-monitor physical pixels even on scaled Windows desktops.
             let old_dpi = SetThreadDpiAwarenessContext(-4);
+            // Keep SDL in the same full-screen host that displayed the login wizard.
+            // If Windows refuses cross-process parenting, use the borderless fallback.
+            let host = std::env::var("POCKETOS_WIN_HOST")
+                .ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or_default() as Hwnd;
+            let mut client = Rect::default();
+            if !host.is_null() && GetClientRect(host, &mut client) != 0
+                && client.right > 0 && client.bottom > 0
+            {
+                let style = GetWindowLongPtrW(search.found, -16);
+                SetWindowLongPtrW(search.found, -16,
+                    (style & !0x80cf0000) | 0x40000000);
+                SetParent(search.found, host);
+                if GetParent(search.found) == host {
+                    ShowWindowAsync(search.found, 5);
+                    SetWindowPos(search.found, std::ptr::null_mut(), 0, 0,
+                        client.right, client.bottom, 0x0020 | 0x0040);
+                    SetForegroundWindow(host);
+                    SetFocus(search.found);
+                    println!("UI:EMBEDDED");
+                    if old_dpi != 0 { SetThreadDpiAwarenessContext(old_dpi); }
+                    return true;
+                }
+                SetWindowLongPtrW(search.found, -16, style);
+            }
             // Borderless window avoids the SDL exclusive-fullscreen transition during GL startup.
             let style = GetWindowLongPtrW(search.found, -16);
             SetWindowLongPtrW(

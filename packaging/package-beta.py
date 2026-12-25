@@ -4,8 +4,9 @@ No installer or manifest is required. No secrets/backups are included.
 import argparse,pathlib,zipfile,hashlib,json
 p=argparse.ArgumentParser();p.add_argument('--runtime',default='D:/PocketOS');p.add_argument('--out',required=True);p.add_argument('--image');p.add_argument('--qemu');a=p.parse_args()
 r=pathlib.Path(a.runtime);out=pathlib.Path(a.out);out.mkdir(parents=True,exist_ok=True)
-archive=out/'PocketOS-0.4.0-beta.2-usb.zip'
+archive=out/'PocketOS-0.4.0-beta.3-usb.zip'
 components=[(r/'PocketOS.exe','PocketOS/PocketOS.exe'),(r/'pocketos-core.exe','PocketOS/pocketos-core.exe')]
+components += [(r/n,'PocketOS/'+n) for n in ('CryptSharp.dll','CryptSharp-LICENSE.txt')]
 project=pathlib.Path(__file__).resolve().parents[1]
 components += [(project/n,'PocketOS/'+n) for n in ('README.md','LICENSE','THIRD_PARTY.md')]
 components += [(r/'system'/n,'PocketOS/system/'+n) for n in ['vmlinuz','initrd.img']]

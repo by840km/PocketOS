@@ -226,6 +226,15 @@ fn missing(root: &Path) -> Vec<PathBuf> {
     absent
 }
 
+// A Wayland/GTK exit can close the progress pipe while the guest is running.
+// Status is best effort: a broken pipe must not drop the VM's supervisor.
+macro_rules! notify_ui {
+    ($($arg:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout().lock(), $($arg)*);
+    }};
+}
+
 fn run() -> Result<(), String> {
     let exe = env::current_exe().map_err(|e| e.to_string())?;
     let opts = parse(
@@ -255,6 +264,9 @@ fn run() -> Result<(), String> {
     #[cfg(target_os = "linux")]
     let opts = Options {
         graphics: match opts.graphics {
+            Graphics::Auto if matches!(opts.accel, Accel::Kvm)
+                && env::var_os("POCKETOS_EMBED_DIR").is_some()
+                && env::var_os("POCKETOS_RENDER_NODE").is_some() => Graphics::Auto,
             Graphics::Auto => Graphics::Software,
             explicit => explicit,
         },
@@ -283,18 +295,18 @@ fn run() -> Result<(), String> {
         let (outcome, errors, was_ready) = launch(&active)?;
         match outcome {
             supervisor::Outcome::MediaRemoved => {
-                println!("USB removed: PocketOS closed. Volatile session discarded.");
+                notify_ui!("USB removed: PocketOS closed. Volatile session discarded.");
                 return Ok(());
             }
             supervisor::Outcome::Exited(false)
                 if graphics == Graphics::Auto && (!was_ready || graphics_error(&errors)) =>
             {
                 eprintln!("3D initialization failed. Retrying software graphics; performance will be lower.");
-                println!("UI:RETRY");
+                notify_ui!("UI:RETRY");
                 graphics = Graphics::Software;
             }
             supervisor::Outcome::StartupTimeout if graphics == Graphics::Auto => {
-                println!("UI:RETRY");
+                notify_ui!("UI:RETRY");
                 graphics = Graphics::Software;
             }
             supervisor::Outcome::StartupTimeout => {
@@ -304,7 +316,7 @@ fn run() -> Result<(), String> {
             supervisor::Outcome::Exited(true) => break,
         }
     }
-    println!("QEMU exited. This does not verify cloud upload completion.");
+    notify_ui!("QEMU exited. This does not verify cloud upload completion.");
     Ok(())
 }
 
@@ -365,7 +377,18 @@ fn embed_display(args: &mut Vec<String>, directory: &Path) -> Result<(), String>
         .iter()
         .position(|v| v == "-display")
         .ok_or("Missing display option")?;
-    args[display + 1] = "none".into();
+    let gl = args[display + 1].ends_with("gl=on");
+    args[display + 1] = if gl {
+        let node = env::var("POCKETOS_RENDER_NODE").map_err(|_| "No GPU render node")?;
+        let number = node.strip_prefix("/dev/dri/renderD").ok_or("Invalid GPU device")?;
+        if number.parse::<u32>().is_err() {
+            return Err("Invalid GPU device".into());
+        }
+        format!("egl-headless,rendernode={node}")
+    } else {
+        "none".into()
+    };
+
     args.extend([
         "-vnc".into(),
         format!("unix:{path}/screen"),
@@ -380,6 +403,19 @@ fn launch(opts: &Options) -> Result<(supervisor::Outcome, String, bool), String>
     let volume = supervisor::windows::Volume::capture(&opts.root)?;
     let channel = boot::BootChannel::new()?;
     let mut args = qemu_args(opts)?;
+    #[cfg(target_os = "linux")]
+    if opts.graphics == Graphics::Software {
+        args.last_mut().ok_or("Missing kernel arguments")?.push_str(" pocketos.software=1");
+    }
+    #[cfg(windows)]
+    if let Some(boot) = env::var_os("POCKETOS_WIN_BOOT") {
+        let path = PathBuf::from(boot);
+        if !path.is_absolute() || path.file_name() != Some(std::ffi::OsStr::new("boot.img")) {
+            return Err("Invalid Windows session image".into());
+        }
+        let initrd = args.iter().position(|v| v == "-initrd").ok_or("Missing initrd")?;
+        args[initrd+1] = path.into_os_string().into_string().map_err(|_| "Invalid session path")?;
+    }
     #[cfg(target_os = "linux")]
     if let Ok(path) = env::var("POCKETOS_ADMIN_INITRD") {
         let (pid, fd) = path.strip_prefix("/proc/").and_then(|v| v.split_once("/fd/"))
@@ -416,7 +452,7 @@ fn launch(opts: &Options) -> Result<(supervisor::Outcome, String, bool), String>
         "-serial".into(),
         "chardev:boot".into(),
     ]);
-    println!("UI:START");
+    notify_ui!("UI:START");
     #[cfg(target_os = "linux")]
     let media = fs::metadata(&opts.root).map_err(|e| e.to_string())?;
     let mut command = Command::new(emulator(&opts.root));
@@ -447,6 +483,8 @@ fn launch(opts: &Options) -> Result<(supervisor::Outcome, String, bool), String>
     if let Some(directory) = env::var_os("POCKETOS_EMBED_DIR") {
         embed_display(&mut args, Path::new(&directory))?;
     }
+    #[cfg(target_os = "linux")]
+    notify_ui!("UI:{}", if opts.graphics == Graphics::Software { "SOFTWARE" } else { "VIRGL" });
     let mut child = command
         .args(args)
         .current_dir(opts.root.join(if cfg!(target_os = "linux") {
@@ -457,6 +495,18 @@ fn launch(opts: &Options) -> Result<(supervisor::Outcome, String, bool), String>
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("Could not start QEMU: {e}"))?;
+    #[cfg(windows)]
+    if env::var("POCKETOS_PRIORITY").as_deref() != Ok("normal") {
+        use std::os::windows::io::AsRawHandle;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetPriorityClass(process: *mut std::ffi::c_void, priority: u32) -> i32;
+        }
+        // ABOVE_NORMAL_PRIORITY_CLASS is local to this child, never high/realtime.
+        if unsafe { SetPriorityClass(child.as_raw_handle(), 0x8000) } == 0 {
+            eprintln!("Using normal QEMU priority: {}", std::io::Error::last_os_error());
+        }
+    }
     #[cfg(windows)]
     let _job = match supervisor::windows::Job::attach(&child) {
         Ok(job) => job,
@@ -511,31 +561,31 @@ fn launch(opts: &Options) -> Result<(supervisor::Outcome, String, bool), String>
                 match stage.as_str() {
                     "PROFILE" => {
                         profile_ready = true;
-                        println!("UI:PROFILE");
+                        notify_ui!("UI:PROFILE");
                     }
                     "READY" if !profile_ready => {
                         failed = true;
-                        println!("UI:ERROR:profile-initrd-required");
+                        notify_ui!("UI:ERROR:profile-initrd-required");
                     }
                     "READY" => {
                         desktop_ready = true;
                     }
                     value if value.starts_with("ERROR") => {
                         failed = true;
-                        println!("UI:{}", value);
+                        notify_ui!("UI:{}", value);
                     }
-                    _ => println!("UI:{}", stage),
+                    _ => notify_ui!("UI:{}", stage),
                 }
             }
             #[cfg(windows)]
             if desktop_ready && !ready && boot::window(pid, true) {
                 ready = true;
-                println!("UI:READY");
+                notify_ui!("UI:READY");
             }
             #[cfg(target_os = "linux")]
             if desktop_ready && !ready {
                 ready = true;
-                println!("UI:READY");
+                notify_ui!("UI:READY");
             }
             if !ready {
                 #[cfg(windows)]
@@ -636,6 +686,8 @@ mod tests {
     #[test]
     fn embedded_linux_desktop_uses_only_private_unix_sockets() {
         let options = parse(Vec::<String>::new(), PathBuf::from(".")).unwrap();
+        let mut options = options;
+        options.graphics = Graphics::Software;
         let mut args = qemu_args(&options).unwrap();
         embed_display(&mut args, Path::new("/tmp/pocketos-test")).unwrap();
         assert!(args
